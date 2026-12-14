@@ -4,11 +4,12 @@
 // a recording fake. Owner: plat.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createECDH, createHmac, generateKeyPairSync, randomBytes, verify } from 'node:crypto';
+import { createECDH, createHash, createHmac, generateKeyPairSync, randomBytes, verify } from 'node:crypto';
 import * as lib from '../functions/push-dispatch/lib.ts';
 import { makeFcmSender, fcmOutcome } from '../functions/push-dispatch/fcm.ts';
 import { makeApnsSender, apnsOutcome } from '../functions/push-dispatch/apns.ts';
 import { verifyWebhook, mailsFor, undeliverable } from '../functions/auth-email/hook.ts';
+import { proposal } from '../../tools/templates/auth-code206.mjs';
 
 const delivery = (over = {}) => ({
   user_id: 'u1',
@@ -288,4 +289,192 @@ test('auth-email: addresses that can never receive mail are refused before the m
   for (const a of ['priya@gmail.com', 'ops@jarurat.care', 'a.b+c@sub.domain.co.in', 'me@examples.com']) {
     assert.equal(undeliverable(a), false, a);
   }
+});
+
+const authMailerUrl = 'https://mailer.fixture.invalid/api/v1/transactional/send';
+const authSesUrl = 'https://email.ap-south-1.amazonaws.com/v2/email/outbound-emails';
+const authEmail = 'otp+fixture@jarurat.care';
+const authCode = '01234567';
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+let authFixtureId = 0;
+
+async function authHook(t, { mailer = () => Response.json({ status: 'sent' }),
+                             ses = () => Response.json({ MessageId: 'fixture' }), env = {} } = {}) {
+  let handler;
+  const calls = [];
+  const logs = [];
+  const enteredMailer = Promise.withResolvers();
+  const enteredSes = Promise.withResolvers();
+  const settings = {
+    SEND_EMAIL_HOOK_SECRET: secret,
+    MAIL_URL: new URL(authMailerUrl).origin,
+    MAIL_API_KEY: 'mailer-fixture',
+    SES_AWS_ACCESS_KEY_ID: 'access-fixture',
+    SES_AWS_SECRET_ACCESS_KEY: 'secret-fixture',
+    SES_AUTH_CONFIGURATION_SET: 'otp-fixture',
+    ...env,
+  };
+  const deno = Object.getOwnPropertyDescriptor(globalThis, 'Deno');
+  Object.defineProperty(globalThis, 'Deno', { configurable: true, value: {
+    env: { get: name => settings[name] }, serve: fn => { handler = fn; },
+  } });
+  t.after(() => {
+    if (deno) Object.defineProperty(globalThis, 'Deno', deno);
+    else delete globalThis.Deno;
+  });
+  t.mock.method(console, 'log', line => logs.push(JSON.parse(line)));
+  t.mock.method(console, 'error', line => logs.push(JSON.parse(line)));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const call = { url, ...options, started: Date.now() };
+    calls.push(call);
+    if (url === authMailerUrl) {
+      enteredMailer.resolve(call);
+      return mailer(call);
+    }
+    assert.equal(url, authSesUrl);
+    enteredSes.resolve(call);
+    return ses(call);
+  });
+  await import(`../functions/auth-email/index.ts?fixture=${++authFixtureId}`);
+
+  async function request({ action = 'email_change', email = authEmail, valid = true, two = false } = {}) {
+    const body = JSON.stringify({ user: { email, new_email: 'new@jarurat.care' }, email_data: {
+      email_action_type: action, token: authCode, token_new: two ? '76543210' : undefined,
+    } });
+    const headers = sign(body);
+    return handler(new Request('https://hook.fixture.invalid', { method: 'POST', body, headers: {
+      'webhook-id': headers.id, 'webhook-timestamp': headers.timestamp,
+      'webhook-signature': valid ? headers.signature : 'v1,invalid',
+    } }));
+  }
+  return { calls, logs, request, enteredMailer: enteredMailer.promise, enteredSes: enteredSes.promise };
+}
+
+test('auth-email: Mailer success keeps the protected template contract and skips SES', async t => {
+  const hook = await authHook(t);
+  assert.deepEqual(await (await hook.request()).json(), {});
+  assert.deepEqual(hook.calls.map(call => call.url), [authMailerUrl]);
+  assert.deepEqual(JSON.parse(hook.calls[0].body), {
+    template: 'dek-otp', to: authEmail, data: { CODE: authCode, EMAIL: authEmail, FROM_NAME: 'Dek' },
+  });
+  assert.equal(hook.logs.length, 1);
+  assert.deepEqual(hook.logs[0], { path: 'mailer', status: 200, ms: hook.logs[0].ms, email_hash: sha256(authEmail) });
+  assert(hook.logs[0].ms >= 0);
+});
+
+test('auth-email: Mailer timeout aborts at 2500 ms and SES delivers the same code', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const hook = await authHook(t, { mailer: () => new Promise(() => {}) });
+  const response = hook.request();
+  const primary = await hook.enteredMailer;
+  t.mock.timers.tick(2499);
+  assert.equal(primary.signal.aborted, false);
+  t.mock.timers.tick(1);
+  const fallback = await hook.enteredSes;
+  assert.equal(primary.signal.aborted, true);
+  assert.equal(fallback.started - primary.started, 2500);
+  assert.deepEqual(await (await response).json(), {});
+  assert.deepEqual(hook.logs, [{ path: 'ses', status: 200, ms: 2500, email_hash: sha256(authEmail) }]);
+});
+
+test('auth-email: Mailer 500 falls back to the SigV4 signed SES v2 request', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: new Date('2026-12-14T12:00:00Z') });
+  const hook = await authHook(t, { mailer: () => new Response(null, { status: 500 }) });
+  assert.deepEqual(await (await hook.request()).json(), {});
+  assert.deepEqual(hook.calls.map(call => call.url), [authMailerUrl, authSesUrl]);
+  const call = hook.calls[1];
+  const body = JSON.parse(call.body);
+  const html = proposal.target.htmlBody.replaceAll('{{APP_NAME}}', 'Dek').replaceAll('{{APP_INITIAL}}', 'D')
+    .replaceAll('{{FROM_NAME}}', 'Dek').replaceAll('{{CODE}}', authCode).replaceAll('{{EMAIL}}', authEmail);
+  assert.equal(body.FromEmailAddress, 'no-reply@auth.jarurat.care');
+  assert.equal(body.ConfigurationSetName, 'otp-fixture');
+  assert.deepEqual(body.Destination, { ToAddresses: [authEmail] });
+  assert.deepEqual(body.Content.Simple.Subject, { Data: `Your Dek sign-in code: ${authCode}`, Charset: 'UTF-8' });
+  assert.deepEqual(body.Content.Simple.Body.Html, { Data: html, Charset: 'UTF-8' });
+  assert.equal(body.Content.Simple.Body.Text.Charset, 'UTF-8');
+  // This preimage was rendered by the Mailer's EmailTextRenderer.
+  assert.equal(sha256(body.Content.Simple.Body.Text.Data), '84a37952e5454315cfaa3b23dff8cf090e874a41718a0faea805a50b3d3c8a46');
+
+  const headers = new Headers(call.headers);
+  const auth = headers.get('authorization');
+  const scope = '20261214/ap-south-1/ses/aws4_request';
+  const signed = 'content-type;host;x-amz-content-sha256;x-amz-date';
+  const digest = sha256(call.body);
+  assert.equal(headers.get('x-amz-content-sha256'), digest);
+  assert.equal(headers.get('x-amz-date'), '20261214T120000Z');
+  const canonicalHeaders = `content-type:application/json\nhost:email.ap-south-1.amazonaws.com\nx-amz-content-sha256:${digest}\nx-amz-date:20261214T120000Z\n`;
+  const canonical = ['POST', '/v2/email/outbound-emails', '', canonicalHeaders, signed, digest].join('\n');
+  const key = ['20261214', 'ap-south-1', 'ses', 'aws4_request'].reduce(
+    (previous, part) => createHmac('sha256', previous).update(part).digest(), 'AWS4secret-fixture');
+  const signature = createHmac('sha256', key).update(`AWS4-HMAC-SHA256\n20261214T120000Z\n${scope}\n${sha256(canonical)}`).digest('hex');
+  assert.equal(auth, `AWS4-HMAC-SHA256 Credential=access-fixture/${scope}, SignedHeaders=${signed}, Signature=${signature}`);
+});
+
+test('auth-email: Mailer 429, transport failure and missing Mailer config allow SES', async t => {
+  const options = [
+    { mailer: () => new Response(null, { status: 429 }) },
+    { mailer: () => { throw new Error('connection failed'); } },
+    { env: { MAIL_API_KEY: '', SES_AUTH_CONFIGURATION_SET: '' } },
+  ];
+  for (const [i, option] of options.entries()) {
+    await t.test(`fallback case ${i + 1}`, async sub => {
+      const hook = await authHook(sub, option);
+      assert.deepEqual(await (await hook.request()).json(), {});
+      assert.equal(hook.logs[0].path, 'ses');
+      assert.equal(hook.calls.at(-1).url, authSesUrl);
+      if (i === 2) {
+        assert.equal(hook.calls.length, 1);
+        assert.equal(Object.hasOwn(JSON.parse(hook.calls[0].body), 'ConfigurationSetName'), false);
+      }
+    });
+  }
+});
+
+test('auth-email: both providers failing returns the structured error Auth passes to callers', async t => {
+  const hook = await authHook(t, {
+    mailer: () => new Response(null, { status: 500 }),
+    ses: () => new Response(`${authEmail} ${authCode}`, { status: 503 }),
+  });
+  const response = await hook.request();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    error: { http_code: 503, message: 'The sign-in code could not be emailed. Try again in a minute.' },
+  });
+  assert.equal(hook.logs.length, 1);
+  assert.deepEqual(hook.logs[0], { path: 'failed', status: 503, ms: hook.logs[0].ms, email_hash: sha256(authEmail) });
+});
+
+test('auth-email: secure email changes share one sub-4500 ms budget even if both providers hang', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const bothMailer = Promise.withResolvers();
+  const bothSes = Promise.withResolvers();
+  const stall = (seen, ready) => call => {
+    seen.push(call);
+    if (seen.length === 2) ready.resolve();
+    return new Promise(() => {});
+  };
+  const primary = [], fallback = [];
+  const hook = await authHook(t, { mailer: stall(primary, bothMailer), ses: stall(fallback, bothSes) });
+  const response = hook.request({ two: true });
+  await bothMailer.promise;
+  t.mock.timers.tick(2500);
+  await bothSes.promise;
+  t.mock.timers.tick(1899);
+  assert(fallback.every(call => !call.signal.aborted));
+  t.mock.timers.tick(1);
+  assert.equal((await (await response).json()).error.http_code, 503);
+  assert(fallback.every(call => call.signal.aborted));
+  assert.equal(hook.logs.length, 2);
+  assert(hook.logs.every(log => log.path === 'failed' && log.ms === 4400 && log.status === 0));
+});
+
+test('auth-email: permanent Mailer rejection, forged signature and hook refusals never try SES', async t => {
+  const hook = await authHook(t, { mailer: () => new Response(null, { status: 400 }) });
+  assert.equal((await (await hook.request()).json()).error.http_code, 503);
+  assert.equal((await hook.request({ valid: false })).status, 401);
+  const unsupported = await hook.request({ action: 'magiclink' });
+  assert.equal((await unsupported.json()).error.message, 'Use the Dek app to get a sign-in code.');
+  const undeliverable = await hook.request({ email: 'fake@example.invalid' });
+  assert.equal((await undeliverable.json()).error.message, 'That email address cannot receive mail.');
+  assert.deepEqual(hook.calls.map(call => call.url), [authMailerUrl]);
 });

@@ -1,4 +1,4 @@
-// The actual unchanged signed hook, HMAC verifier and mail mapping. All transport
+// The signed hook, HMAC verifier and mail mapping. All transport
 // is trapped at a reserved fake URL; there is no real Auth, SDK or provider.
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
@@ -11,18 +11,18 @@ const secret = 'v1,whsec_' + btoa(String.fromCharCode(...key));
 async function fixture() {
   let handler; const mails=[];
   const env={SEND_EMAIL_HOOK_SECRET:secret,MAIL_URL:'https://hook-mailer.fixture.invalid',MAIL_API_KEY:'fixture-only'};
-  const context=createContext({Request,Response,Headers,TextEncoder,Uint8Array,crypto,AbortSignal,btoa,atob,console:{log(){},error(){}},
+  const context=createContext({Request,Response,Headers,TextEncoder,Uint8Array,crypto,AbortSignal,AbortController,setTimeout,clearTimeout,btoa,atob,console:{log(){},error(){}},
     Deno:{env:{get:name=>env[name]},serve:fn=>handler=fn},fetch:async(url,options)=>{
       assert.equal(url,'https://hook-mailer.fixture.invalid/api/v1/transactional/send');mails.push(JSON.parse(options.body));return Response.json({status:'sent'});
     }});
-  const sources=await Promise.all(['index.ts','hook.ts'].map(name=>readFile(new URL('../functions/auth-email/'+name,import.meta.url),'utf8')));
-  // Pin original Git content independently of rendering; allow Git's Windows
-  // checkout line-ending conversion without changing either hook source file.
-  for(const [i,hash] of ['db7736d146bb93f4e6c23f0a3f81612698b0164460639e5fd6277d7d92c26238','3c68d6e786c84ea4b9b3ff977aecc50e388618b3ddea38b3a1a5dd2e0420a790'].entries())
+  const names=['index.ts','hook.ts','ses.ts','template.ts'];
+  const sources=await Promise.all(names.map(name=>readFile(new URL('../functions/auth-email/'+name,import.meta.url),'utf8')));
+  // Pin the hook entrypoint and the original verifier, allowing Git's Windows line endings.
+  for(const [i,hash] of ['ec8d8b0bbf06bdc4839429647b835881461e8f60d82b1653abc6930987904c32','3c68d6e786c84ea4b9b3ff977aecc50e388618b3ddea38b3a1a5dd2e0420a790'].entries())
     assert.equal(createHash('sha256').update(sources[i].replaceAll('\r\n','\n')).digest('hex'),hash);
-  const core=new SourceTextModule(stripTypeScriptTypes(sources[1]),{context});
-  const entry=new SourceTextModule(stripTypeScriptTypes(sources[0]),{context});
-  await entry.link(spec=>{assert.equal(spec,'./hook.ts');return core;});await entry.evaluate();
+  const modules=new Map(names.map((name,i)=>[`./${name}`,new SourceTextModule(stripTypeScriptTypes(sources[i]),{context})]));
+  const entry=modules.get('./index.ts');
+  await entry.link(spec=>{assert(modules.has(spec),`Unexpected import ${spec}`);return modules.get(spec);});await entry.evaluate();
   async function call(action, valid=true) {
     const body=JSON.stringify({user:{email:'before@hook206.fixture',new_email:'after@hook206.fixture'},email_data:{email_action_type:action,token:'01234567',token_new:'76543210'}});
     const id='fixture206', timestamp=String(Math.floor(Date.now()/1000));

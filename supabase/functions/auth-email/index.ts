@@ -1,7 +1,5 @@
-// auth-email: the Supabase Auth Send Email Hook. Every sign-in code (signup,
-// magiclink, recovery, invite, email change, reauthentication) is delivered through
-// the JCF Mailer transactional API with the 'dek-otp' template, exactly the call the
-// legacy mail-otp function made, instead of Supabase's rate-capped built-in mailer.
+// auth-email: the Supabase Auth Send Email Hook. Email change codes go through the
+// JCF Mailer transactional API, with direct SES as a fallback for transient failures.
 //
 // Auth signs each call (Standard Webhooks, secret SEND_EMAIL_HOOK_SECRET =
 // 'v1,whsec_...'); anything unsigned, stale or forged gets 401 and no mail. Deployed
@@ -11,14 +9,22 @@
 // .test, example.com, ...) are refused before the mailer, and a signed request with
 // header x-dek-dry-run: 1 returns what would be sent without sending (tests).
 import { domainOf, mailsFor, undeliverable, verifyWebhook, type HookPayload, type Mail, type Verdict } from './hook.ts';
+import { sendSes, sha256 } from './ses.ts';
 
 const SECRETS = (Deno.env.get('SEND_EMAIL_HOOK_SECRET') ?? '').split('|').map((s) => s.trim()).filter(Boolean);
 const MAIL_URL = (Deno.env.get('MAIL_URL') || 'https://mailer.jarurat.care').replace(/\/+$/, '');
 const MAIL_API_KEY = Deno.env.get('MAIL_API_KEY') ?? '';
 const MAIL_TEMPLATE = Deno.env.get('MAIL_TEMPLATE') || 'dek-otp';
+const SES = {
+  accessKeyId: Deno.env.get('SES_AWS_ACCESS_KEY_ID') ?? '',
+  secretAccessKey: Deno.env.get('SES_AWS_SECRET_ACCESS_KEY') ?? '',
+  configurationSet: Deno.env.get('SES_AUTH_CONFIGURATION_SET')?.trim(),
+};
+const SES_CONFIGURED = Boolean(SES.accessKeyId && SES.secretAccessKey);
 const ALLOWED_ACTIONS = new Set(['email_change', 'email_change_new', 'email_change_current']);
 const FROM_NAME = 'Dek';
-const MAILER_TIMEOUT_MS = 4000;   // Auth gives a hook about 5 s
+const MAILER_TIMEOUT_MS = 2500;
+const HOOK_BUDGET_MS = 4400;   // Auth gives a hook about 5 s
 
 function reply(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -31,19 +37,56 @@ function refuse(httpCode: number, message: string): Response {
   return reply(200, { error: { http_code: httpCode, message } });
 }
 
-async function send(m: Mail): Promise<{ ok: boolean; status: number; detail?: string }> {
+async function attempt(timeoutMs: number, request: (signal: AbortSignal) => Promise<Response>): Promise<number> {
+  if (timeoutMs <= 0) return 0;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<number>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(0);
+      controller.abort();
+    }, timeoutMs);
+  });
   try {
-    const res = await fetch(`${MAIL_URL}/api/v1/transactional/send`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${MAIL_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ template: MAIL_TEMPLATE, to: m.to, data: { CODE: m.code, EMAIL: m.to, FROM_NAME } }),
-      signal: AbortSignal.timeout(MAILER_TIMEOUT_MS),
+    const response = request(controller.signal).then((res) => {
+      void res.body?.cancel().catch(() => {});
+      return res.status;
     });
-    if (res.ok) return { ok: true, status: res.status };
-    return { ok: false, status: res.status, detail: (await res.text()).slice(0, 200) };
-  } catch (e) {
-    return { ok: false, status: 0, detail: String((e as Error)?.message ?? e).slice(0, 200) };
+    return await Promise.race([response, timeout]);
+  } catch {
+    return 0;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+function accepted(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+async function send(m: Mail, deadline: number): Promise<boolean> {
+  const start = Date.now();
+  const data = { CODE: m.code, EMAIL: m.to, FROM_NAME };
+  let path = 'mailer';
+  let status = 0;
+  if (MAIL_API_KEY) {
+    status = await attempt(Math.min(MAILER_TIMEOUT_MS, deadline - Date.now()), (signal) =>
+      fetch(`${MAIL_URL}/api/v1/transactional/send`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${MAIL_API_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ template: MAIL_TEMPLATE, to: m.to, data }),
+        signal,
+      }));
+  }
+  if (SES_CONFIGURED && (status === 0 || status === 429 || (status >= 500 && status < 600))) {
+    path = 'ses';
+    status = await attempt(deadline - Date.now(), (signal) => sendSes(SES, data, signal));
+  }
+  const ok = accepted(status);
+  const ms = Date.now() - start;
+  const emailHash = await sha256(m.to.toLowerCase());
+  console.log(JSON.stringify({ path: ok ? path : 'failed', ms, status, email_hash: emailHash }));
+  return ok;
 }
 
 async function verified(req: Request, raw: string): Promise<Verdict> {
@@ -61,6 +104,7 @@ async function verified(req: Request, raw: string): Promise<Verdict> {
 }
 
 Deno.serve(async (req) => {
+  const deadline = Date.now() + HOOK_BUDGET_MS;
   if (req.method !== 'POST') return reply(405, { error: { http_code: 405, message: 'POST only.' } });
   if (!SECRETS.length) return refuse(500, 'The sign-in email hook is not configured.');
   const raw = await req.text();
@@ -96,14 +140,13 @@ Deno.serve(async (req) => {
     console.log(JSON.stringify({ action, mailed: 0, refused: mails.map((m) => domainOf(m.to)) }));
     return refuse(400, 'That email address cannot receive mail.');
   }
-  if (!MAIL_API_KEY) return refuse(503, 'Sign-in codes cannot be emailed right now. Use your password, or try again later.');
-  for (const m of mails) {
-    const r = await send(m);
-    if (!r.ok) {
-      console.error(JSON.stringify({ action, domain: domainOf(m.to), mailer_status: r.status, detail: r.detail }));
-      return refuse(503, 'The sign-in code could not be emailed. Try again in a minute.');
-    }
+  // Secure email change can have two independent recipients under one hook deadline.
+  const results = await Promise.all(mails.map((m) => send(m, deadline)));
+  if (!MAIL_API_KEY && !SES_CONFIGURED) {
+    return refuse(503, 'Sign-in codes cannot be emailed right now. Use your password, or try again later.');
   }
-  console.log(JSON.stringify({ action, mailed: mails.length, domains: mails.map((m) => domainOf(m.to)) }));
+  if (results.some((ok) => !ok)) {
+    return refuse(503, 'The sign-in code could not be emailed. Try again in a minute.');
+  }
   return reply(200, {});
 });
