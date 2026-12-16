@@ -9,7 +9,7 @@
 // .test, example.com, ...) are refused before the mailer, and a signed request with
 // header x-dek-dry-run: 1 returns what would be sent without sending (tests).
 import { domainOf, mailsFor, undeliverable, verifyWebhook, type HookPayload, type Mail, type Verdict } from './hook.ts';
-import { sendSes, sha256 } from './ses.ts';
+import { sendSes, sha256 } from '../_shared/ses.ts';
 
 const SECRETS = (Deno.env.get('SEND_EMAIL_HOOK_SECRET') ?? '').split('|').map((s) => s.trim()).filter(Boolean);
 const MAIL_URL = (Deno.env.get('MAIL_URL') || 'https://mailer.jarurat.care').replace(/\/+$/, '');

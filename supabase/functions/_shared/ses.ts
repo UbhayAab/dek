@@ -1,6 +1,6 @@
-import { renderCode, type CodeFields } from './template.ts';
+import { renderCode, type CodeFields } from './auth-code-template.ts';
 
-type SesConfig = {
+export type SesConfig = {
   accessKeyId: string;
   secretAccessKey: string;
   configurationSet?: string;
@@ -24,11 +24,11 @@ async function hmac(key: BufferSource, value: string): Promise<ArrayBuffer> {
   return crypto.subtle.sign('HMAC', imported, enc.encode(value));
 }
 
-export async function sendSes(config: SesConfig, fields: CodeFields, signal: AbortSignal): Promise<Response> {
-  const message = renderCode(fields);
+export async function sendSes(config: SesConfig, fields: CodeFields, signal: AbortSignal, app: 'Arc' | 'Dek' = 'Dek'): Promise<Response> {
+  const message = renderCode(fields, app);
   const content = (Data: string) => ({ Data, Charset: 'UTF-8' });
   const body = JSON.stringify({
-    FromEmailAddress: 'no-reply@auth.jarurat.care',
+    FromEmailAddress: app === 'Arc' ? 'Arc <no-reply@auth.jarurat.care>' : 'no-reply@auth.jarurat.care',
     Destination: { ToAddresses: [fields.EMAIL.toLowerCase()] },
     Content: { Simple: {
       Subject: content(message.subject),

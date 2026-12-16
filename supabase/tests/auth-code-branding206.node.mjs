@@ -8,14 +8,24 @@ const source=new URL('../functions/auth-code/index.ts',import.meta.url);
 const email='fictional-owner@example.test';
 async function fixture({mail=true,reason=null,mailStatus=200}={}){
  let handler;const calls=[],mails=[],clients=[];let issued;
- const sdk={rpc:async(name,args)=>{calls.push({name,args});if(name==='svc_auth_code_issue'){issued=args;return{data:reason?{ok:false,reason}:{ok:true,mail}};}if(name==='svc_auth_code_verify')return{data:{ok:Boolean(issued&&args.p_email===issued.p_email&&args.p_code_hash===issued.p_code_hash&&args.p_request_hash===issued.p_request_hash),existing:true,reason:'wrong_code'}};if(name==='svc_auth_code_release')return{data:{ok:true}};throw Error('Unexpected RPC');},auth:{admin:{generateLink:async args=>{calls.push({name:'generateLink',args});return{data:{properties:{hashed_token:'fictional-link'},user:{last_sign_in_at:'2026-11-01'}}};},createUser:async()=>{throw Error('No account creation expected');}},verifyOtp:async args=>{calls.push({name:'verifyOtp',args});return{data:{session:{access_token:'fixture-access',refresh_token:'fixture-refresh',expires_in:3600,token_type:'bearer'}}};}}};
+ const sdk={rpc:(name,args)=>({abortSignal:async()=>{calls.push({name,args});if(name==='svc_auth_code_issue'){issued=args;return{data:reason?{ok:false,reason}:{ok:true,mail,issuance_id:mail?crypto.randomUUID():null}};}if(name==='svc_auth_code_verify')return{data:{ok:Boolean(issued&&args.p_email===issued.p_email&&args.p_code_hash===issued.p_code_hash&&args.p_request_hash===issued.p_request_hash),existing:true,reason:'wrong_code'}};if(name==='svc_auth_code_release')return{data:{ok:true}};throw Error('Unexpected RPC');}}),auth:{admin:{generateLink:async args=>{calls.push({name:'generateLink',args});return{data:{properties:{hashed_token:'fictional-link'},user:{last_sign_in_at:'2026-11-01'}}};},createUser:async()=>{throw Error('No account creation expected');}},verifyOtp:async args=>{calls.push({name:'verifyOtp',args});return{data:{session:{access_token:'fixture-access',refresh_token:'fixture-refresh',expires_in:3600,token_type:'bearer'}}};}}};
  const env={SUPABASE_URL:'https://identity.fixture.invalid',SUPABASE_SECRET_KEYS:JSON.stringify(['sb_secret_fixture_only']),DEK_INTERNAL_SECRET:'fictional-hmac-only',MAIL_URL:'https://mailer.fixture.invalid',MAIL_API_KEY:'fictional-mail-key'};
- const context=createContext({Request,Response,Headers,TextEncoder,Uint8Array,Uint32Array,crypto,AbortSignal,btoa,setTimeout:fn=>{queueMicrotask(fn);return 0;},Deno:{env:{get:key=>env[key]},serve:fn=>handler=fn},fetch:async(url,options)=>{assert.equal(url,'https://mailer.fixture.invalid/api/v1/transactional/send');assert.equal(options.method,'POST');mails.push(JSON.parse(options.body));return Response.json({status:'sent'},{status:mailStatus});}});
- const mod=new SourceTextModule(stripTypeScriptTypes(await readFile(source,'utf8')),{context});
+ const logs=[];
+ const context=createContext({Request,Response,Headers,TextEncoder,Uint8Array,Uint32Array,crypto,AbortSignal,AbortController,performance,btoa,setTimeout,clearTimeout,console:{log:line=>logs.push(JSON.parse(line))},Deno:{env:{get:key=>env[key]},serve:fn=>handler=fn},fetch:async(url,options)=>{assert.equal(url,'https://mailer.fixture.invalid/api/v1/transactional/send');assert.equal(options.method,'POST');mails.push(JSON.parse(options.body));return Response.json(mailStatus===200?{status:'sent',messageId:'primary-receipt'}:mailStatus===503?{status:'blocked'}:{status:'failed'},{status:mailStatus});}});
+ const paths=['index.ts','delivery.ts','telemetry.ts','../_shared/ses.ts','../_shared/auth-code-template.ts'].map(path=>new URL(path,source));
+ const modules=new Map(await Promise.all(paths.map(async url=>[
+   url.href,new SourceTextModule(stripTypeScriptTypes(await readFile(url,'utf8')),{context,identifier:url.href}),
+ ])));
+ const mod=modules.get(source.href);
  const stub=new SyntheticModule(['createClient'],function(){this.setExport('createClient',(url,key,options)=>{clients.push({url,options});return sdk;});},{context});
- await mod.link(spec=>{assert.match(spec,/^npm:@supabase\/supabase-js@2\.117\.2$/);return stub;});await mod.evaluate();
+ await mod.link((spec,parent)=>{
+   if(spec==='npm:@supabase/supabase-js@2.117.2')return stub;
+   const module=modules.get(new URL(spec,parent.identifier).href);
+   assert(module,`Unexpected import ${spec}`);
+   return module;
+ });await mod.evaluate();
  const call=async(body,origin)=>{const response=await handler(new Request('https://identity.fixture.invalid/functions/v1/auth-code',{method:'POST',headers:{'Content-Type':'application/json',...(origin?{Origin:origin}:{})},body:JSON.stringify(body)}));return{status:response.status,body:await response.json()};};
- return{call,calls,mails,clients};
+ return{call,calls,mails,clients,logs};
 }
 for(const origin of['https://arc.jarurat.care','https://arc-55i.pages.dev','https://abc123.arc-55i.pages.dev'])test('Arc request receives fixed Arc merge fields from '+origin,async()=>{
  const f=await fixture();const r=await f.call({action:'send',email,app:'arc'},origin);assert.equal(r.status,200);assert.equal(f.mails.length,1);assert.equal(f.mails[0].template,'dek-otp-shared206');assert.equal(f.mails[0].data.APP_NAME,'Arc');assert.equal(f.mails[0].data.APP_INITIAL,'A');assert.equal(f.mails[0].data.FROM_NAME,'Arc');assert.match(f.mails[0].data.CODE,/^\d{8}$/);assert.equal(f.mails[0].to,email);assert(r.body.request);
@@ -39,6 +49,26 @@ test('wrong request remains denied and never creates provider session',async()=>
 });
 test('unknown account returns generic request and no mail after brand validation',async()=>{
  const f=await fixture({mail:false});const r=await f.call({action:'send',email,app:'arc'},'https://arc.jarurat.care');assert.equal(r.status,200);assert.equal(r.body.ok,true);assert(r.body.request);assert.equal(f.mails.length,0);
+});
+test('success and decoy expose the same envelope, with stable per-issuance delivery correlation in private telemetry',async()=>{
+ const known=await fixture(),unknown=await fixture({mail:false});
+ const [accepted,decoy]=await Promise.all([known.call({action:'send',email}),unknown.call({action:'send',email})]);
+ const next=await known.call({action:'send',email});
+ assert.deepEqual(Object.keys(accepted.body),Object.keys(decoy.body));
+ assert.equal(next.status,200);
+ const [first,second]=known.mails;
+ assert.notEqual(first.idempotencyKey,second.idempotencyKey);
+ assert.equal(first.sourceRecord,first.idempotencyKey);
+ assert.equal(known.logs[0].issuance,first.idempotencyKey);
+ assert.equal(known.logs[1].issuance,first.idempotencyKey);
+ assert.deepEqual(known.logs.slice(0,2).map(log=>log.state),['issued','accepted']);
+ assert.equal(unknown.logs[0].state,'decoy');
+ for(const log of known.logs) {
+   for(const secret of [email,accepted.body.request,next.body.request,first.data.CODE,second.data.CODE]) {
+     // Only inspect string field values, since a duration is a number.
+     assert(!Object.values(log).includes(secret));
+   }
+ }
 });
 test('rate and mail failure semantics stay unchanged',async()=>{
  const limited=await fixture({reason:'too_soon'});assert.equal((await limited.call({action:'send',email})).status,429);assert.equal(limited.mails.length,0);
