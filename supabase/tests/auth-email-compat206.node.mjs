@@ -15,10 +15,10 @@ async function fixture() {
     Deno:{env:{get:name=>env[name]},serve:fn=>handler=fn},fetch:async(url,options)=>{
       assert.equal(url,'https://hook-mailer.fixture.invalid/api/v1/transactional/send');mails.push(JSON.parse(options.body));return Response.json({status:'sent'});
     }});
-  const names=['index.ts','hook.ts','../_shared/ses.ts','../_shared/auth-code-template.ts'];
+  const names=['index.ts','hook.ts','../_shared/ses.ts','../_shared/auth-code-template.ts','../_shared/auth-monitor.ts'];
   const sources=await Promise.all(names.map(name=>readFile(new URL('../functions/auth-email/'+name,import.meta.url),'utf8')));
   // Pin the hook entrypoint and the original verifier, allowing Git's Windows line endings.
-  for(const [i,hash] of ['ec8d8b0bbf06bdc4839429647b835881461e8f60d82b1653abc6930987904c32','3c68d6e786c84ea4b9b3ff977aecc50e388618b3ddea38b3a1a5dd2e0420a790'].entries())
+  for(const [i,hash] of ['fbbce39122f48026747a5206635de5bdc2f895cabe5b7d1b5ffd5df367954e70','3c68d6e786c84ea4b9b3ff977aecc50e388618b3ddea38b3a1a5dd2e0420a790'].entries())
     assert.equal(createHash('sha256').update(sources[i].replace('../_shared/ses.ts','./ses.ts').replaceAll('\r\n','\n')).digest('hex'),hash);
   const modules=new Map(names.map((name,i)=>{
     const identifier=new URL('../functions/auth-email/'+name,import.meta.url).href;

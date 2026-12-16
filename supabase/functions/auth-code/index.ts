@@ -17,6 +17,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.117.2';
 import { deliverCode, withinBudget } from './delivery.ts';
 import { record } from './telemetry.ts';
+import { withAuthEvents, type AuthEvents } from '../_shared/auth-monitor.ts';
 
 function pickKey(raw: string | undefined, prefix: string): string {
   if (!raw) return '';
@@ -150,6 +151,7 @@ const databaseBusy = (error: { code?: string } | null | undefined) =>
 
 async function send(
   email: string, inviteCode: string | null, ip: string | null, app: 'Arc' | 'Dek', started: number, deadline: number,
+  events?: AuthEvents,
 ): Promise<Response> {
   if (!MAIL_API_KEY || !PEPPER || !SECRET_KEY) return fail('not_configured');
   const code = newCode();
@@ -159,10 +161,17 @@ async function send(
   if (!hashes) return fail('busy');
 
   const dbStarted = performance.now();
-  const issued = await withinBudget(deadline, DATABASE_MS, async signal => await admin.rpc('svc_auth_code_issue', {
-    p_email: email, p_code_hash: hashes[0], p_request_hash: hashes[1], p_invite_code: inviteCode, p_ip: ip,
-  }).abortSignal(signal));
+  let issueSignal: AbortSignal | undefined;
+  const issued = await withinBudget(deadline, DATABASE_MS, async signal => {
+    issueSignal = signal;
+    return await admin.rpc('svc_auth_code_issue', {
+      p_email: email, p_code_hash: hashes[0], p_request_hash: hashes[1], p_invite_code: inviteCode, p_ip: ip,
+    }).abortSignal(signal);
+  });
   if (!issued || issued.error) {
+    if (issueSignal?.aborted || (issued?.error?.code === '57014' && /statement timeout/i.test(issued.error.message))) {
+      events?.emit('code-issue-timeout', crypto.randomUUID());
+    }
     record('issue', 'failed', dbStarted, { reason: databaseBusy(issued?.error) ? 'busy' : 'server' });
     return databaseBusy(issued?.error) ? fail('busy') : reply(500, { error: 'server', message: 'Could not start sign-in. Try again.' });
   }
@@ -180,13 +189,15 @@ async function send(
   record('issue', data.mail ? 'issued' : 'decoy', dbStarted, { issuance });
   const replyAt = started + 500 + Math.random() * 350;
   if (issuance && data.mail) {
+    events?.emit('eligible-issued', issuance);
     const mailStarted = performance.now();
     const outcome = await deliverCode({ url: MAIL_URL, apiKey: MAIL_API_KEY, ses: SES }, {
       issuance, email, code, app, template: app === 'Arc' ? ARC_MAIL_TEMPLATE : MAIL_TEMPLATE,
     }, deadline - RESPONSE_MARGIN_MS, async signal => {
       const claim = await admin.rpc('svc_auth_code_claim_fallback', { p_issuance: issuance }).abortSignal(signal);
       return !claim.error && claim.data === true;
-    });
+    }, events);
+    if (outcome.path === 'ses' && outcome.state === 'accepted') events?.emit('accepted', issuance);
     record('delivery', outcome.state, mailStarted, { issuance, ...outcome });
     // Recipient outcomes and uncertain acceptance use the same public answer as
     // a decoy. An accepted message can still arrive after an ambiguous response.
@@ -259,7 +270,7 @@ async function verify(email: string, code: string, request: string, deadline: nu
   });
 }
 
-Deno.serve(async (req) => {
+Deno.serve(withAuthEvents(Deno.env.get('OPS_AUTH_MONITOR_URL'), Deno.env.get('OPS_AUTH_EVENT_TOKEN'), async (req, events) => {
   const started = performance.now();
   const deadline = started + REQUEST_MS;
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
@@ -274,11 +285,11 @@ Deno.serve(async (req) => {
     if (!app) return fail('invalid_request');
     // new codes are 22 base62 characters; migrated legacy links carry 24 base64url or 32 hex
     const invite = typeof body.invite_code === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(body.invite_code) ? body.invite_code : null;
-    return send(email, invite, clientIp(req), app, started, deadline);
+    return send(email, invite, clientIp(req), app, started, deadline, events);
   }
   if (body.action === 'verify') {
     const code = typeof body.code === 'string' || typeof body.code === 'number' ? String(body.code).replace(/[^0-9]/g, '') : '';
     return verify(email, code, typeof body.request === 'string' ? body.request : '', deadline);
   }
   return reply(400, { error: 'invalid_request', message: 'Unknown action.' });
-});
+}));

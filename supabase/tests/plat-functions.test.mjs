@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createECDH, createHash, createHmac, generateKeyPairSync, randomBytes, verify } from 'node:crypto';
+import { registerHooks } from 'node:module';
 import * as lib from '../functions/push-dispatch/lib.ts';
 import { makeFcmSender, fcmOutcome } from '../functions/push-dispatch/fcm.ts';
 import { makeApnsSender, apnsOutcome } from '../functions/push-dispatch/apns.ts';
@@ -296,6 +297,9 @@ const authSesUrl = 'https://email.ap-south-1.amazonaws.com/v2/email/outbound-ema
 const authEmail = 'otp+fixture@jarurat.care';
 const authCode = '01234567';
 const issuance = '874cf0c4-dfd8-4349-9eac-639e0415a373';
+const monitorOrigin = 'https://monitor.fixture.invalid';
+const monitorUrl = `${monitorOrigin}/auth-event`;
+const monitorSecrets = { OPS_AUTH_MONITOR_URL: monitorOrigin, OPS_AUTH_EVENT_TOKEN: 'monitor-fixture' };
 const retainedContentLost = {
   status: 'failed', state: 'FAILED', jobId: 17, attempts: 0, message_id: null,
   error: 'The message carried a secret held only in memory, and this process no longer has it.',
@@ -327,6 +331,175 @@ const mailer = (body, status = 200) => () => Response.json(body, { status });
 const sent = mailer({ status: 'sent', messageId: 'primary-receipt', jobId: 17 });
 const notRecorded = mailer({ status: 'unknown' }, 404);
 const lost = () => { throw new TypeError('transport fixture'); };
+
+let codeFixtureId = 0;
+
+async function codeHandler(t, { env = {}, issue, responses = [], monitor, waitUntil = true } = {}) {
+  const calls = [];
+  const background = [];
+  const settings = {
+    SUPABASE_URL: 'https://auth.fixture.invalid', SUPABASE_SECRET_KEYS: 'sb_secret_fixture',
+    DEK_INTERNAL_SECRET: 'hmac-fixture', MAIL_URL: new URL(authMailerUrl).origin, MAIL_API_KEY: 'mailer-fixture',
+    ...monitorSecrets, ...env,
+  };
+  let handler;
+  const globals = {
+    Deno: { env: { get: key => settings[key] }, serve: fn => { handler = fn; } },
+    EdgeRuntime: waitUntil ? { waitUntil: promise => background.push(promise) } : undefined,
+    authCodeFixtureClient: { rpc: (name, args) => ({ abortSignal: signal => {
+      assert.equal(name, 'svc_auth_code_issue');
+      return issue ? issue(signal, args) : Promise.resolve({ data: { ok: true, mail: true, issuance_id: issuance } });
+    } }) },
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
+  }
+  t.mock.method(console, 'log', () => {});
+  const mail = responses.slice();
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const call = { url, ...options };
+    calls.push(call);
+    if (url === monitorUrl) return monitor ? monitor(call) : new Response(null, { status: 204 });
+    const next = mail.shift();
+    assert(next, `Unexpected request to ${url}`);
+    return next(url, options);
+  });
+  const loader = registerHooks({ resolve(specifier, context, next) {
+    if (specifier === 'npm:@supabase/supabase-js@2.117.2') {
+      return { url: 'data:text/javascript,export const createClient = () => globalThis.authCodeFixtureClient', shortCircuit: true };
+    }
+    return next(specifier, context);
+  } });
+  try {
+    await import(`../functions/auth-code/index.ts?monitor=${++codeFixtureId}`);
+  } finally {
+    loader.deregister();
+  }
+  const request = () => handler(new Request('https://auth.fixture.invalid', {
+    method: 'POST', body: JSON.stringify({ action: 'send', email: authEmail }),
+  }));
+  return { calls, background, request };
+}
+
+function monitorEvents(calls, started) {
+  return calls.filter(call => call.url === monitorUrl).map(call => {
+    assert.equal(call.method, 'POST');
+    assert.equal(new Headers(call.headers).get('authorization'), 'Bearer monitor-fixture');
+    assert.equal(new Headers(call.headers).get('content-type'), 'application/json');
+    const event = JSON.parse(call.body);
+    assert.deepEqual(Object.keys(event).sort(), ['at', 'id', 'kind']);
+    assert.match(event.id, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+    assert(Number.isSafeInteger(event.at) && event.at >= started && event.at <= Date.now());
+    return event;
+  });
+}
+
+test('auth monitor: login emits each observed transition once with the issuance UUID', async t => {
+  const queued = mailer({ status: 'queued', jobId: 17 }, 202);
+  for (const [reconcile, expected] of [
+    [mailer({ status: 'sent', jobId: 17, message_id: 'receipt-fixture' }), ['eligible-issued', 'queued', 'accepted']],
+    [mailer(retainedContentLost), ['eligible-issued', 'queued', 'queue-ended']],
+    [mailer({ status: 'in_progress', jobId: 17 }), ['eligible-issued', 'queued']],
+    [lost, ['eligible-issued', 'queued']],
+  ]) {
+    await t.test(expected.join(', '), async sub => {
+      const started = Date.now();
+      const login = await codeHandler(sub, { responses: [queued, reconcile] });
+      assert.equal((await login.request()).status, 200);
+      await Promise.all(login.background);
+      const events = monitorEvents(login.calls, started);
+      assert.deepEqual(events.map(event => event.kind), expected);
+      assert(events.every(event => event.id === issuance));
+      assert.equal(JSON.parse(login.calls.find(call => call.url === authMailerUrl).body).sourceRecord, issuance);
+    });
+  }
+});
+
+test('auth monitor: only confirmed issue timeouts emit, with a distinct random request UUID', async t => {
+  const cases = [
+    [() => new Promise(() => {}), 503, true],
+    [async () => ({ error: { code: '57014', message: 'canceling statement due to statement timeout' } }), 503, true],
+    [async () => ({ error: { code: '57014', message: 'canceling statement due to user request' } }), 503, false],
+    [async () => ({ data: { ok: false, reason: 'busy' } }), 503, false],
+    [async () => ({ data: { ok: true, mail: false } }), 200, false],
+    [async () => { throw new Error('transport fixture'); }, 503, false],
+  ];
+  const timeoutIds = new Set();
+  for (const [issue, status, emits] of cases) {
+    await t.test(`${status}, timeout event: ${emits}`, async sub => {
+      const started = Date.now();
+      const login = await codeHandler(sub, { issue });
+      assert.equal((await login.request()).status, status);
+      await Promise.all(login.background);
+      const events = monitorEvents(login.calls, started);
+      assert.deepEqual(events.map(event => event.kind), emits ? ['code-issue-timeout'] : []);
+      if (emits) timeoutIds.add(events[0].id);
+    });
+  }
+  assert.equal(timeoutIds.size, 2);
+});
+
+test('auth monitor: either missing secret disables sends', async t => {
+  for (const secret of Object.keys(monitorSecrets)) {
+    await t.test(secret, async sub => {
+      const login = await codeHandler(sub, { env: { [secret]: undefined }, responses: [sent] });
+      assert.equal((await login.request()).status, 200);
+      assert.deepEqual(login.background, []);
+      assert.deepEqual(login.calls.map(call => call.url), [authMailerUrl]);
+    });
+  }
+});
+
+test('auth monitor: a 10 second fetch adds no login wait and is cut off at 1.5 seconds', async t => {
+  const elapsed = async handler => {
+    const start = performance.now();
+    assert.equal((await handler.request()).status, 200);
+    return performance.now() - start;
+  };
+  t.mock.method(Math, 'random', () => 0);
+  let baseline;
+  await t.test('disabled', async sub => {
+    const login = await codeHandler(sub, { env: { OPS_AUTH_EVENT_TOKEN: undefined }, responses: [sent] });
+    baseline = await elapsed(login);
+  });
+  await t.test('hanging monitor', async sub => {
+    const entered = Promise.withResolvers();
+    const login = await codeHandler(sub, { responses: [sent], monitor: call => {
+      entered.resolve(call.signal);
+      return new Promise(resolve => setTimeout(resolve, 10_000).unref());
+    } });
+    const started = performance.now();
+    const responseMs = await elapsed(login);
+    sub.diagnostic(`Login response: ${Math.round(baseline)} ms disabled, ${Math.round(responseMs)} ms with hanging monitor`);
+    assert(responseMs - baseline < 200, `baseline: ${baseline} ms, enabled: ${responseMs} ms`);
+    assert.equal(login.calls.filter(call => call.url === monitorUrl).length, 0);
+    assert.equal(login.background.length, 1);
+    const signal = await entered.promise;
+    assert.equal(signal.aborted, false);
+    await Promise.all(login.background);
+    assert.equal(signal.aborted, true);
+    assert(performance.now() - started < 3000);
+  });
+});
+
+test('auth monitor: without waitUntil the deferred retry preserves the original event', { timeout: 4000 }, async t => {
+  const retried = Promise.withResolvers();
+  const attempts = [];
+  const login = await codeHandler(t, { responses: [sent], waitUntil: false, monitor: call => {
+    if (JSON.parse(call.body).kind !== 'accepted') return new Response(null, { status: 204 });
+    attempts.push(call.body);
+    if (attempts.length === 1) return new Response(null, { status: 503 });
+    retried.resolve();
+    return new Response(null, { status: 204 });
+  } });
+  assert.equal((await login.request()).status, 200);
+  assert.equal(login.calls.filter(call => call.url === monitorUrl).length, 0);
+  await retried.promise;
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+});
 
 test('auth-code: Mailer acceptance carries issuance and fixed brand; queued and replay reconcile', async t => {
   await t.test('sent', async sub => {
@@ -441,6 +614,7 @@ async function authHook(t, { mailer = () => Response.json({ status: 'sent' }),
                              ses = () => Response.json({ MessageId: 'fixture' }), env = {} } = {}) {
   let handler;
   const calls = [];
+  const background = [];
   const logs = [];
   const enteredMailer = Promise.withResolvers();
   const enteredSes = Promise.withResolvers();
@@ -461,11 +635,20 @@ async function authHook(t, { mailer = () => Response.json({ status: 'sent' }),
     if (deno) Object.defineProperty(globalThis, 'Deno', deno);
     else delete globalThis.Deno;
   });
+  const edge = Object.getOwnPropertyDescriptor(globalThis, 'EdgeRuntime');
+  Object.defineProperty(globalThis, 'EdgeRuntime', { configurable: true, value: {
+    waitUntil: promise => background.push(promise),
+  } });
+  t.after(() => {
+    if (edge) Object.defineProperty(globalThis, 'EdgeRuntime', edge);
+    else delete globalThis.EdgeRuntime;
+  });
   t.mock.method(console, 'log', line => logs.push(JSON.parse(line)));
   t.mock.method(console, 'error', line => logs.push(JSON.parse(line)));
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const call = { url, ...options, started: Date.now() };
     calls.push(call);
+    if (url === monitorUrl) return new Response(null, { status: 204 });
     if (url === authMailerUrl) {
       enteredMailer.resolve(call);
       return mailer(call);
@@ -486,8 +669,25 @@ async function authHook(t, { mailer = () => Response.json({ status: 'sent' }),
       'webhook-signature': valid ? headers.signature : 'v1,invalid',
     } }));
   }
-  return { calls, logs, request, enteredMailer: enteredMailer.promise, enteredSes: enteredSes.promise };
+  return { calls, logs, request, background, enteredMailer: enteredMailer.promise, enteredSes: enteredSes.promise };
 }
+
+test('auth monitor: signed email-change Mailer jobs emit correlated queue and acceptance events', async t => {
+  for (const [reply, expected] of [
+    [mailer({ status: 'queued', jobId: 17 }, 202), 'queued'],
+    [sent, 'accepted'],
+  ]) {
+    await t.test(expected, async sub => {
+      const started = Date.now();
+      const hook = await authHook(sub, { mailer: reply, env: monitorSecrets });
+      assert.deepEqual(await (await hook.request()).json(), {});
+      await Promise.all(hook.background);
+      const events = monitorEvents(hook.calls, started);
+      assert.deepEqual(events.map(event => event.kind), [expected]);
+      assert.equal(events[0].id, JSON.parse(hook.calls[0].body).sourceRecord);
+    });
+  }
+});
 
 test('auth-email: Mailer success keeps the protected template contract and skips SES', async t => {
   const hook = await authHook(t);

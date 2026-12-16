@@ -12,7 +12,7 @@ async function fixture({mail=true,reason=null,mailStatus=200}={}){
  const env={SUPABASE_URL:'https://identity.fixture.invalid',SUPABASE_SECRET_KEYS:JSON.stringify(['sb_secret_fixture_only']),DEK_INTERNAL_SECRET:'fictional-hmac-only',MAIL_URL:'https://mailer.fixture.invalid',MAIL_API_KEY:'fictional-mail-key'};
  const logs=[];
  const context=createContext({Request,Response,Headers,TextEncoder,Uint8Array,Uint32Array,crypto,AbortSignal,AbortController,performance,btoa,setTimeout,clearTimeout,console:{log:line=>logs.push(JSON.parse(line))},Deno:{env:{get:key=>env[key]},serve:fn=>handler=fn},fetch:async(url,options)=>{assert.equal(url,'https://mailer.fixture.invalid/api/v1/transactional/send');assert.equal(options.method,'POST');mails.push(JSON.parse(options.body));return Response.json(mailStatus===200?{status:'sent',messageId:'primary-receipt'}:mailStatus===503?{status:'blocked'}:{status:'failed'},{status:mailStatus});}});
- const paths=['index.ts','delivery.ts','telemetry.ts','../_shared/ses.ts','../_shared/auth-code-template.ts'].map(path=>new URL(path,source));
+ const paths=['index.ts','delivery.ts','telemetry.ts','../_shared/ses.ts','../_shared/auth-code-template.ts','../_shared/auth-monitor.ts'].map(path=>new URL(path,source));
  const modules=new Map(await Promise.all(paths.map(async url=>[
    url.href,new SourceTextModule(stripTypeScriptTypes(await readFile(url,'utf8')),{context,identifier:url.href}),
  ])));

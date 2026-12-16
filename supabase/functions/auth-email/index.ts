@@ -10,6 +10,7 @@
 // header x-dek-dry-run: 1 returns what would be sent without sending (tests).
 import { domainOf, mailsFor, undeliverable, verifyWebhook, type HookPayload, type Mail, type Verdict } from './hook.ts';
 import { sendSes, sha256 } from '../_shared/ses.ts';
+import { mailerTransition, withAuthEvents, type AuthEvents } from '../_shared/auth-monitor.ts';
 
 const SECRETS = (Deno.env.get('SEND_EMAIL_HOOK_SECRET') ?? '').split('|').map((s) => s.trim()).filter(Boolean);
 const MAIL_URL = (Deno.env.get('MAIL_URL') || 'https://mailer.jarurat.care').replace(/\/+$/, '');
@@ -37,7 +38,10 @@ function refuse(httpCode: number, message: string): Response {
   return reply(200, { error: { http_code: httpCode, message } });
 }
 
-async function attempt(timeoutMs: number, request: (signal: AbortSignal) => Promise<Response>): Promise<number> {
+async function attempt(
+  timeoutMs: number, request: (signal: AbortSignal) => Promise<Response>,
+  observe?: (response: Response, controller: AbortController) => void,
+): Promise<number> {
   if (timeoutMs <= 0) return 0;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -49,7 +53,8 @@ async function attempt(timeoutMs: number, request: (signal: AbortSignal) => Prom
   });
   try {
     const response = request(controller.signal).then((res) => {
-      void res.body?.cancel().catch(() => {});
+      if (observe && !controller.signal.aborted) observe(res, controller);
+      else void res.body?.cancel().catch(() => {});
       return res.status;
     });
     return await Promise.race([response, timeout]);
@@ -64,19 +69,36 @@ function accepted(status: number): boolean {
   return status >= 200 && status < 300;
 }
 
-async function send(m: Mail, deadline: number): Promise<boolean> {
+function observeMailer(events: AuthEvents, id: string, response: Response, controller: AbortController) {
+  const at = Date.now();
+  events.observe(async signal => {
+    const abortRead = () => controller.abort();
+    signal.addEventListener('abort', abortRead, { once: true });
+    try {
+      const body: unknown = await response.json();
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return;
+      const { kind } = mailerTransition(body as Record<string, unknown>, response.ok, false);
+      if (kind) return { kind, id, at };
+    } finally {
+      signal.removeEventListener('abort', abortRead);
+    }
+  });
+}
+
+async function send(m: Mail, deadline: number, events?: AuthEvents): Promise<boolean> {
   const start = Date.now();
   const data = { CODE: m.code, EMAIL: m.to, FROM_NAME };
   let path = 'mailer';
   let status = 0;
   if (MAIL_API_KEY) {
+    const issuance = events ? crypto.randomUUID() : undefined;
     status = await attempt(Math.min(MAILER_TIMEOUT_MS, deadline - Date.now()), (signal) =>
       fetch(`${MAIL_URL}/api/v1/transactional/send`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${MAIL_API_KEY}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ template: MAIL_TEMPLATE, to: m.to, data }),
+        body: JSON.stringify({ template: MAIL_TEMPLATE, to: m.to, data, sourceRecord: issuance }),
         signal,
-      }));
+      }), events && issuance ? (response, controller) => observeMailer(events, issuance, response, controller) : undefined);
   }
   if (SES_CONFIGURED && (status === 0 || status === 429 || (status >= 500 && status < 600))) {
     path = 'ses';
@@ -103,7 +125,7 @@ async function verified(req: Request, raw: string): Promise<Verdict> {
   return verdict;
 }
 
-Deno.serve(async (req) => {
+Deno.serve(withAuthEvents(Deno.env.get('OPS_AUTH_MONITOR_URL'), Deno.env.get('OPS_AUTH_EVENT_TOKEN'), async (req, events) => {
   const deadline = Date.now() + HOOK_BUDGET_MS;
   if (req.method !== 'POST') return reply(405, { error: { http_code: 405, message: 'POST only.' } });
   if (!SECRETS.length) return refuse(500, 'The sign-in email hook is not configured.');
@@ -141,7 +163,7 @@ Deno.serve(async (req) => {
     return refuse(400, 'That email address cannot receive mail.');
   }
   // Secure email change can have two independent recipients under one hook deadline.
-  const results = await Promise.all(mails.map((m) => send(m, deadline)));
+  const results = await Promise.all(mails.map((m) => send(m, deadline, events)));
   if (!MAIL_API_KEY && !SES_CONFIGURED) {
     return refuse(503, 'Sign-in codes cannot be emailed right now. Use your password, or try again later.');
   }
@@ -149,4 +171,4 @@ Deno.serve(async (req) => {
     return refuse(503, 'The sign-in code could not be emailed. Try again in a minute.');
   }
   return reply(200, {});
-});
+}));
