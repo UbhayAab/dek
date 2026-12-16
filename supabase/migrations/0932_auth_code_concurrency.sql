@@ -132,7 +132,8 @@ begin
      and c.consumed_at is null and c.expires_at > clock_timestamp();
   return found;
 end $$;
-revoke all on function api.svc_auth_code_claim_fallback(uuid) from public;
+revoke all on function api.svc_auth_code_claim_fallback(uuid) from public, anon, authenticated;
+grant execute on function api.svc_auth_code_claim_fallback(uuid) to service_role;
 
 create or replace function api.svc_auth_code_verify(p_email text, p_code_hash text, p_request_hash text)
 returns jsonb language plpgsql security definer set search_path = ''
