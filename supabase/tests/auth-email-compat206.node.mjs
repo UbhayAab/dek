@@ -15,14 +15,17 @@ async function fixture() {
     Deno:{env:{get:name=>env[name]},serve:fn=>handler=fn},fetch:async(url,options)=>{
       assert.equal(url,'https://hook-mailer.fixture.invalid/api/v1/transactional/send');mails.push(JSON.parse(options.body));return Response.json({status:'sent'});
     }});
-  const names=['index.ts','hook.ts','ses.ts','template.ts'];
+  const names=['index.ts','hook.ts','../_shared/ses.ts','../_shared/auth-code-template.ts'];
   const sources=await Promise.all(names.map(name=>readFile(new URL('../functions/auth-email/'+name,import.meta.url),'utf8')));
   // Pin the hook entrypoint and the original verifier, allowing Git's Windows line endings.
   for(const [i,hash] of ['ec8d8b0bbf06bdc4839429647b835881461e8f60d82b1653abc6930987904c32','3c68d6e786c84ea4b9b3ff977aecc50e388618b3ddea38b3a1a5dd2e0420a790'].entries())
-    assert.equal(createHash('sha256').update(sources[i].replaceAll('\r\n','\n')).digest('hex'),hash);
-  const modules=new Map(names.map((name,i)=>[`./${name}`,new SourceTextModule(stripTypeScriptTypes(sources[i]),{context})]));
-  const entry=modules.get('./index.ts');
-  await entry.link(spec=>{assert(modules.has(spec),`Unexpected import ${spec}`);return modules.get(spec);});await entry.evaluate();
+    assert.equal(createHash('sha256').update(sources[i].replace('../_shared/ses.ts','./ses.ts').replaceAll('\r\n','\n')).digest('hex'),hash);
+  const modules=new Map(names.map((name,i)=>{
+    const identifier=new URL('../functions/auth-email/'+name,import.meta.url).href;
+    return [identifier,new SourceTextModule(stripTypeScriptTypes(sources[i]),{context,identifier})];
+  }));
+  const entry=modules.get(new URL('../functions/auth-email/index.ts',import.meta.url).href);
+  await entry.link((spec,parent)=>{const mod=modules.get(new URL(spec,parent.identifier).href);assert(mod,`Unexpected import ${spec}`);return mod;});await entry.evaluate();
   async function call(action, valid=true) {
     const body=JSON.stringify({user:{email:'before@hook206.fixture',new_email:'after@hook206.fixture'},email_data:{email_action_type:action,token:'01234567',token_new:'76543210'}});
     const id='fixture206', timestamp=String(Math.floor(Date.now()/1000));

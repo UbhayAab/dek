@@ -25,7 +25,9 @@ import { getState, setState } from '../store/state';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const OFFLINE = 'You are offline or the connection dropped. Check it and try again.';
-const CODE_TIMEOUT_MS = 20_000;   // the function waits up to 12 s for the Mailer
+const CODE_TIMEOUT_MS = 6_000;
+const SEND_UNAVAILABLE = "We couldn't send your code right now. Try again in a minute, or use another sign-in method.";
+const EXPIRED_CODE = 'This code has expired. Request a new one.';
 
 // ---------------------------------------------------------------- errors
 
@@ -72,6 +74,7 @@ const REASON_CODE: Record<string, ErrorCode> = {
   expired: 'invalid_input',
   wrong_code: 'invalid_input',
   network: 'network',
+  timeout: 'network',
 };
 
 export class CodeError extends DekError {
@@ -88,7 +91,7 @@ export class CodeError extends DekError {
 
 // The sending side is down or saturated: the screen offers the password instead.
 export function isMailProblem(e: unknown): boolean {
-  return e instanceof CodeError && ['mail_failed', 'busy', 'not_configured', 'server', 'too_many'].includes(e.reason);
+  return e instanceof CodeError && ['mail_failed', 'busy', 'not_configured', 'server', 'network', 'timeout'].includes(e.reason);
 }
 
 function normalizeEmail(email: string): string {
@@ -145,29 +148,38 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 async function callAuthCode(body: Record<string, unknown>): Promise<CodeReply> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), CODE_TIMEOUT_MS);
-  let res: Response;
   try {
-    res = await fetch(`${config.supabaseUrl}/functions/v1/auth-code`, {
+    const res = await fetch(`${config.supabaseUrl}/functions/v1/auth-code`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', apikey: config.supabaseKey, Authorization: `Bearer ${config.supabaseKey}` },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     });
-  } catch {
-    // No answer at all: offline, or the request timed out.
+    let j: CodeReply = {};
+    try {
+      const payload: unknown = await res.json();
+      if (payload && typeof payload === 'object') j = payload as CodeReply;
+    } catch (error) {
+      if (ctrl.signal.aborted) throw error;
+    }
+    if (res.ok) return j;
+    const reason = typeof j.error === 'string' ? j.error
+      : res.status === 429 ? 'too_many' : res.status >= 500 ? 'server' : 'invalid_request';
+    const sending = body.action === 'send';
+    const message = reason === 'expired' ? EXPIRED_CODE
+      : sending && reason === 'server' ? SEND_UNAVAILABLE
+      : typeof j.message === 'string' ? j.message
+      : sending ? SEND_UNAVAILABLE : 'Could not check the code. Try again.';
+    throw new CodeError(reason, message, res.status, num(j.retry_after), num(j.attempts_left));
+  } catch (error) {
+    if (error instanceof CodeError) throw error;
+    if (ctrl.signal.aborted) {
+      throw new CodeError('timeout', body.action === 'send' ? SEND_UNAVAILABLE : 'Checking the code took too long. Try again.', 0);
+    }
     throw new CodeError('network', OFFLINE, 0);
   } finally {
     clearTimeout(timer);
   }
-  let j: CodeReply = {};
-  try {
-    j = (await res.json()) as CodeReply;
-  } catch {
-    j = {};
-  }
-  if (res.ok) return j;
-  const reason = j.error ?? (res.status >= 500 ? 'server' : 'invalid_request');
-  throw new CodeError(reason, j.message ?? 'Something went wrong. Try again.', res.status, num(j.retry_after), num(j.attempts_left));
 }
 
 const codePurpose = new Map<string, 'signin' | 'reset'>();
@@ -181,7 +193,10 @@ export async function sendEmailCode(email: string, opts: { purpose?: 'signin' | 
   // New codes are 22 base62 characters; migrated legacy links carry base64url or hex.
   const invite = opts.inviteCode && /^[A-Za-z0-9_-]{8,64}$/.test(opts.inviteCode) ? opts.inviteCode : null;
   const reply = await callAuthCode({ action: 'send', email: e, ...(invite ? { invite_code: invite } : {}) });
-  if (reply.request) codeRequest.set(e, reply.request);
+  if (reply.ok !== true || typeof reply.request !== 'string' || !/^[A-Za-z0-9_-]{20,100}$/.test(reply.request)) {
+    throw new CodeError('server', SEND_UNAVAILABLE, 502);
+  }
+  codeRequest.set(e, reply.request);
   codePurpose.set(e, opts.purpose ?? 'signin');
 }
 
@@ -190,7 +205,7 @@ export async function verifyEmailCode(email: string, code: string): Promise<void
   const token = code.replace(/\D/g, '');
   if (token.length !== CODE_LENGTH) throw new DekError('invalid_input', `Enter the ${CODE_LENGTH}-digit code from the email.`);
   const request = codeRequest.get(e);
-  if (!request) throw new CodeError('expired', 'Ask for a new code: this page was reloaded since the last one was sent.', 400);
+  if (!request) throw new CodeError('expired', EXPIRED_CODE, 400);
   const reply = await callAuthCode({ action: 'verify', email: e, code: token, request });
   const s = reply.session;
   if (!s?.access_token || !s.refresh_token) throw new CodeError('server', 'Could not finish signing in. Try again.', 500);

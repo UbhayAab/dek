@@ -15,6 +15,8 @@
 //   must never hold a user session: supabase-js would then send that user's token on
 //   every later admin call (2026-10-04 review).
 import { createClient } from 'npm:@supabase/supabase-js@2.117.2';
+import { deliverCode, withinBudget } from './delivery.ts';
+import { record } from './telemetry.ts';
 
 function pickKey(raw: string | undefined, prefix: string): string {
   if (!raw) return '';
@@ -38,6 +40,14 @@ const MAIL_TEMPLATE = Deno.env.get('MAIL_TEMPLATE') ?? 'dek-otp';
 // existing Dek callers keep their current template and merge fields.
 const ARC_MAIL_TEMPLATE = 'dek-otp-shared206';
 const CODE_DIGITS = 8;
+const REQUEST_MS = 4500;
+const DATABASE_MS = 900;
+const RESPONSE_MARGIN_MS = 550;
+const SES = {
+  accessKeyId: Deno.env.get('SES_AWS_ACCESS_KEY_ID') ?? '',
+  secretAccessKey: Deno.env.get('SES_AWS_SECRET_ACCESS_KEY') ?? '',
+  configurationSet: Deno.env.get('SES_AUTH_CONFIGURATION_SET')?.trim(),
+};
 
 // This selects fixed email presentation, never account or code authority.
 // Missing hints keep existing Dek/native clients compatible. Origin headers
@@ -74,15 +84,15 @@ const MESSAGES: Record<string, [number, string]> = {
   too_soon: [429, 'Wait a minute before asking for another code.'],
   too_many: [429, 'Too many codes were requested. Try again in an hour, or sign in with your password.'],
   busy: [503, 'Sign-in codes are busy right now. Try again in a few minutes, or sign in with your password.'],
-  expired: [400, 'That code has expired. Ask for a new one.'],
+  expired: [400, 'This code has expired. Request a new one.'],
   too_many_attempts: [429, 'Too many wrong tries. Ask for a new code later, or sign in with your password.'],
   wrong_code: [400, 'That code is not right. Check your latest sign-in email.'],
-  mail_failed: [502, 'The code could not be emailed right now. Try again shortly, or sign in with your password.'],
+  mail_failed: [502, "We couldn't send your code right now. Try again in a minute, or use another sign-in method."],
   not_configured: [503, 'Email codes are not set up yet. Sign in with your password.'],
 };
 
 function fail(reason: string, extra: Record<string, unknown> = {}): Response {
-  const [status, message] = MESSAGES[reason] ?? [400, 'Something went wrong. Try again.'];
+  const [status, message] = Object.hasOwn(MESSAGES, reason) ? MESSAGES[reason] : [400, 'Something went wrong. Try again.'];
   return reply(status, { error: reason, message, ...extra });
 }
 
@@ -130,100 +140,145 @@ function clientIp(req: Request): string | null {
   return validIp(chain[chain.length - 1]);
 }
 
-const pause = (min: number, max: number) => new Promise((r) => setTimeout(r, min + Math.random() * (max - min)));
+function issuanceId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+    ? value : undefined;
+}
 
-async function send(email: string, inviteCode: string | null, ip: string | null, app: 'Arc' | 'Dek'): Promise<Response> {
+const databaseBusy = (error: { code?: string } | null | undefined) =>
+  !error || error.code === '55P03' || error.code === '57014';
+
+async function send(
+  email: string, inviteCode: string | null, ip: string | null, app: 'Arc' | 'Dek', started: number, deadline: number,
+): Promise<Response> {
   if (!MAIL_API_KEY || !PEPPER || !SECRET_KEY) return fail('not_configured');
   const code = newCode();
   const request = token();
-  const t0 = Date.now();
-  const { data, error } = await admin.rpc('svc_auth_code_issue', {
-    p_email: email, p_code_hash: await hmac(email, code), p_request_hash: await sha256(request),
-    p_invite_code: inviteCode, p_ip: ip,
-  });
-  if (error) return reply(500, { error: 'server', message: 'Could not start sign-in. Try again.' });
-  if (!data?.ok) return fail(data?.reason ?? 'invalid_request', data?.retry_after ? { retry_after: data.retry_after } : {});
-  if (!data.mail) {
-    // no account: same answer, about as slow as a real send, nothing mailed
-    await pause(Math.max(0, 500 - (Date.now() - t0)), 1300);
-    return reply(200, { ok: true, request });
+  const hashes = await withinBudget(Math.min(deadline, started + 150), 150, () =>
+    Promise.all([hmac(email, code), sha256(request)]));
+  if (!hashes) return fail('busy');
+
+  const dbStarted = performance.now();
+  const issued = await withinBudget(deadline, DATABASE_MS, async signal => await admin.rpc('svc_auth_code_issue', {
+    p_email: email, p_code_hash: hashes[0], p_request_hash: hashes[1], p_invite_code: inviteCode, p_ip: ip,
+  }).abortSignal(signal));
+  if (!issued || issued.error) {
+    record('issue', 'failed', dbStarted, { reason: databaseBusy(issued?.error) ? 'busy' : 'server' });
+    return databaseBusy(issued?.error) ? fail('busy') : reply(500, { error: 'server', message: 'Could not start sign-in. Try again.' });
   }
-  const res = await fetch(`${MAIL_URL}/api/v1/transactional/send`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${MAIL_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ template: app === 'Arc' ? ARC_MAIL_TEMPLATE : MAIL_TEMPLATE, to: email,
-      data: app === 'Arc' ? { CODE: code, EMAIL: email, FROM_NAME: 'Arc', APP_NAME: 'Arc', APP_INITIAL: 'A' }
-        : { CODE: code, EMAIL: email, FROM_NAME: 'Dek' } }),
-    signal: AbortSignal.timeout(12_000),
-  }).catch(() => null);
-  // Any 2xx counts as sent (the Mailer answers 202 queued when SES is slow).
-  if (!res || res.status < 200 || res.status > 299) return fail('mail_failed');
+  const { data } = issued;
+  if (!data?.ok) {
+    const reason = data?.reason ?? 'invalid_request';
+    record('issue', 'refused', dbStarted, { reason: Object.hasOwn(MESSAGES, reason) ? reason : 'invalid_request' });
+    return fail(reason, data?.retry_after ? { retry_after: data.retry_after } : {});
+  }
+  const issuance = issuanceId(data.issuance_id);
+  if (data.mail && !issuance) {
+    record('issue', 'failed', dbStarted, { reason: 'missing_issuance' });
+    return fail('not_configured');
+  }
+  record('issue', data.mail ? 'issued' : 'decoy', dbStarted, { issuance });
+  const replyAt = started + 500 + Math.random() * 350;
+  if (issuance && data.mail) {
+    const mailStarted = performance.now();
+    const outcome = await deliverCode({ url: MAIL_URL, apiKey: MAIL_API_KEY, ses: SES }, {
+      issuance, email, code, app, template: app === 'Arc' ? ARC_MAIL_TEMPLATE : MAIL_TEMPLATE,
+    }, deadline - RESPONSE_MARGIN_MS, async signal => {
+      const claim = await admin.rpc('svc_auth_code_claim_fallback', { p_issuance: issuance }).abortSignal(signal);
+      return !claim.error && claim.data === true;
+    });
+    record('delivery', outcome.state, mailStarted, { issuance, ...outcome });
+    // Recipient outcomes and uncertain acceptance use the same public answer as
+    // a decoy. An accepted message can still arrive after an ambiguous response.
+    if (outcome.state === 'failed' && !outcome.jobId) {
+      return fail('mail_failed');
+    }
+  }
+  const delay = Math.min(replyAt, deadline) - performance.now();
+  if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
   return reply(200, { ok: true, request });
 }
 
-async function verify(email: string, code: string, request: string): Promise<Response> {
+async function verify(email: string, code: string, request: string, deadline: number): Promise<Response> {
   if (!PEPPER || !SECRET_KEY) return fail('not_configured');
   if (!new RegExp(`^[0-9]{${CODE_DIGITS}}$`).test(code)) return fail('wrong_code');
   if (!/^[A-Za-z0-9_-]{20,100}$/.test(request)) return fail('expired');
-  const requestHash = await sha256(request);
-  const { data, error } = await admin.rpc('svc_auth_code_verify', {
-    p_email: email, p_code_hash: await hmac(email, code), p_request_hash: requestHash,
-  });
-  if (error) return reply(500, { error: 'server', message: 'Could not check the code. Try again.' });
-  if (!data?.ok) return fail(data?.reason ?? 'wrong_code', data?.attempts_left !== undefined ? { attempts_left: data.attempts_left } : {});
+  const hashes = await withinBudget(deadline, 150, () => Promise.all([hmac(email, code), sha256(request)]));
+  if (!hashes) return fail('busy');
+  const [codeHash, requestHash] = hashes;
+  const dbStarted = performance.now();
+  const checked = await withinBudget(deadline, DATABASE_MS, async signal => await admin.rpc('svc_auth_code_verify', {
+    p_email: email, p_code_hash: codeHash, p_request_hash: requestHash,
+  }).abortSignal(signal));
+  const dbMs = Math.round(performance.now() - dbStarted);
+  if (!checked || checked.error) {
+    record('verify', 'failed', dbStarted, { reason: databaseBusy(checked?.error) ? 'busy' : 'server' });
+    return databaseBusy(checked?.error) ? fail('busy')
+      : reply(500, { error: 'server', message: 'Could not check the code. Try again.' });
+  }
+  const { data } = checked;
+  if (!data?.ok) {
+    const reason = data?.reason ?? 'wrong_code';
+    record('verify', 'refused', dbStarted, { reason: Object.hasOwn(MESSAGES, reason) ? reason : 'wrong_code' });
+    return fail(reason, data?.attempts_left !== undefined ? { attempts_left: data.attempts_left } : {});
+  }
+  const issuance = issuanceId(data.issuance_id);
 
   // From here the code is consumed: on any failure put it back, so the person can retry it.
-  const release = async () => {
-    // the query builder is thenable but has no .catch: a try block, or this would throw
-    try {
-      await admin.rpc('svc_auth_code_release', { p_email: email, p_request_hash: requestHash });
-    } catch {
-      // the code stays consumed; the person asks for a new one
-    }
-  };
-  const serverError = async (message: string) => {
-    await release();
-    return reply(500, { error: 'server', message });
-  };
-
   // Public sign-up is off: an invited newcomer's account is made here (a code was only
   // issued to them because they held a valid invite). Neither call sends any email.
-  if (!data.existing) {
-    const { error: createErr } = await admin.auth.admin.createUser({ email, email_confirm: true });
-    if (createErr && !/already|registered|exists/i.test(createErr.message)) {
-      return serverError('Could not create your account. Try again.');
+  const session = await withinBudget(deadline - RESPONSE_MARGIN_MS, REQUEST_MS, async signal => {
+    // This client and its user session belong to this one request.
+    const once = createClient(SUPABASE_URL, SECRET_KEY, {
+      auth: NO_SESSION, global: { fetch: (input, init) => fetch(input, { ...init, signal }) },
+    });
+    if (!data.existing) {
+      const { error } = await once.auth.admin.createUser({ email, email_confirm: true });
+      if (error && !/already|registered|exists/i.test(error.message)) return null;
     }
+    signal.throwIfAborted();
+    const { data: link, error: linkErr } = await once.auth.admin.generateLink({ type: 'magiclink', email });
+    const hashed = link?.properties?.hashed_token;
+    if (linkErr || !hashed) return null;
+    signal.throwIfAborted();
+    const { data: verified, error: otpErr } = await once.auth.verifyOtp({ type: 'magiclink', token_hash: hashed });
+    return !otpErr && verified?.session ? { session: verified.session, isNew: !link.user?.last_sign_in_at } : null;
+  });
+  if (!session) {
+    await withinBudget(deadline, RESPONSE_MARGIN_MS, async signal => await admin.rpc('svc_auth_code_release', {
+      p_email: email, p_request_hash: requestHash,
+    }).abortSignal(signal));
+    record('verify', 'failed', dbStarted, { issuance, dbMs, reason: 'session' });
+    return reply(500, { error: 'server', message: 'Could not finish signing in. Try again.' });
   }
-  const { data: link, error: linkErr } = await admin.auth.admin.generateLink({ type: 'magiclink', email });
-  const hashed = link?.properties?.hashed_token;
-  if (linkErr || !hashed) return serverError('Could not finish signing in. Try again.');
-  const isNew = !link.user?.last_sign_in_at;
-  // a client for this one request: the session it receives goes to the caller and dies here
-  const once = createClient(SUPABASE_URL, SECRET_KEY, { auth: NO_SESSION });
-  const { data: verified, error: otpErr } = await once.auth.verifyOtp({ type: 'magiclink', token_hash: hashed });
-  const s = verified?.session;
-  if (otpErr || !s) return serverError('Could not finish signing in. Try again.');
+  const s = session.session;
+  record('verify', 'verified', dbStarted, { issuance, dbMs });
   return reply(200, {
     session: { access_token: s.access_token, refresh_token: s.refresh_token, expires_in: s.expires_in, expires_at: s.expires_at, token_type: s.token_type },
-    new_user: isNew,
+    new_user: session.isNew,
   });
 }
 
 Deno.serve(async (req) => {
+  const started = performance.now();
+  const deadline = started + REQUEST_MS;
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   if (req.method !== 'POST') return reply(405, { error: 'method', message: 'POST only.' });
-  let body: { action?: string; email?: string; code?: string; invite_code?: string; request?: string; app?: unknown } = {};
-  try { body = await req.json(); } catch { /* empty body */ }
-  const email = String(body.email ?? '').trim().toLowerCase();
+  const body = await withinBudget(deadline, 150, () => req.json()) as {
+    action?: string; email?: string; code?: string; invite_code?: string; request?: string; app?: unknown;
+  } | null | undefined;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return fail('invalid_request');
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (body.action === 'send') {
     const app = codeApp(req, body.app);
     if (!app) return fail('invalid_request');
     // new codes are 22 base62 characters; migrated legacy links carry 24 base64url or 32 hex
     const invite = typeof body.invite_code === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(body.invite_code) ? body.invite_code : null;
-    return send(email, invite, clientIp(req), app);
+    return send(email, invite, clientIp(req), app, started, deadline);
   }
   if (body.action === 'verify') {
-    return verify(email, String(body.code ?? '').replace(/[^0-9]/g, ''), String(body.request ?? ''));
+    const code = typeof body.code === 'string' || typeof body.code === 'number' ? String(body.code).replace(/[^0-9]/g, '') : '';
+    return verify(email, code, typeof body.request === 'string' ? body.request : '', deadline);
   }
   return reply(400, { error: 'invalid_request', message: 'Unknown action.' });
 });

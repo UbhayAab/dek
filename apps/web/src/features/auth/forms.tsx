@@ -10,13 +10,33 @@ import { Banner, Button, TextField } from '../../ui/kit';
 import { GoogleSignIn } from './GoogleSignIn';
 
 const RESEND_SECONDS = 60;
+const REQUEST_ACCEPTED = 'If this email has access, your code will arrive shortly. Check your inbox and spam folder.';
+const STILL_WAITING = 'Still waiting? Check your email address or use another sign-in method. If your organisation recently added you, ask your administrator to check your sign-in access.';
+
+function useCountdown(initialSeconds: number) {
+  const [until, setUntil] = useState(() => Date.now() + initialSeconds * 1000);
+  const [now, setNow] = useState(Date.now);
+  const remaining = Math.max(0, Math.ceil((until - now) / 1000));
+  const running = remaining > 0;
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [running]);
+  const start = (seconds: number) => {
+    const now = Date.now();
+    setNow(now);
+    setUntil(now + Math.max(0, seconds) * 1000);
+  };
+  return { remaining, start, active: () => until > Date.now() };
+}
 
 export type CodePurpose = 'signin' | 'reset';
 
 type Step =
   | { name: 'password' }
   | { name: 'code-request'; purpose: CodePurpose }
-  | { name: 'code-verify'; purpose: CodePurpose; email: string; wait: number; notice: string | null };
+  | { name: 'code-verify'; purpose: CodePurpose; email: string };
 
 export interface SignInFlowProps {
   heading?: string;
@@ -56,7 +76,7 @@ export function SignInFlow({ heading = 'Sign in to Dek', lead, onSignedIn, invit
         email={email}
         inviteCode={inviteCode}
         onEmail={setEmail}
-        onSent={(e, wait, notice) => setStep({ name: 'code-verify', purpose: step.purpose, email: e, wait, notice })}
+        onSent={(e) => setStep({ name: 'code-verify', purpose: step.purpose, email: e })}
         onBack={() => setStep({ name: 'password' })}
       />
     );
@@ -66,8 +86,6 @@ export function SignInFlow({ heading = 'Sign in to Dek', lead, onSignedIn, invit
       purpose={step.purpose}
       email={step.email}
       inviteCode={inviteCode}
-      wait={step.wait}
-      initialNotice={step.notice}
       onVerified={onSignedIn}
       onChangeEmail={() => setStep({ name: 'code-request', purpose: step.purpose })}
       onUsePassword={() => setStep({ name: 'password' })}
@@ -175,36 +193,43 @@ interface CodeRequestFormProps {
   email: string;
   inviteCode?: string;
   onEmail: (v: string) => void;
-  onSent: (email: string, wait: number, notice: string | null) => void;
+  onSent: (email: string) => void;
   onBack: () => void;
 }
 
 function CodeRequestForm({ purpose, email, inviteCode, onEmail, onSent, onBack }: CodeRequestFormProps) {
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [mailDown, setMailDown] = useState(false);
+  const retry = useCountdown(0);
+  const [limitedEmail, setLimitedEmail] = useState('');
+  const limited = email.trim().toLowerCase() === limitedEmail;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (submitting.current || (limited && retry.active())) return;
     if (!email.trim()) {
       setError('Enter your email address.');
       return;
     }
+    submitting.current = true;
     setBusy(true);
     setError(null);
     setMailDown(false);
     try {
       await actions.sendEmailCode(email, { purpose, inviteCode: inviteCode ?? null });
-      onSent(email.trim(), RESEND_SECONDS, null);
+      onSent(email.trim());
     } catch (err) {
-      if (err instanceof CodeError && err.reason === 'too_soon') {
-        // A code went out a moment ago: use that one.
-        onSent(email.trim(), err.retryAfter ?? RESEND_SECONDS, 'We sent you a code a moment ago. Use the code from that email.');
-        return;
+      if (err instanceof CodeError && err.status === 429) {
+        setLimitedEmail(email.trim().toLowerCase());
+        retry.start(err.retryAfter ?? RESEND_SECONDS);
+      } else {
+        setError(humanError(err));
+        setMailDown(isMailProblem(err));
       }
-      setError(humanError(err));
-      setMailDown(isMailProblem(err));
+    } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -237,7 +262,10 @@ function CodeRequestForm({ purpose, email, inviteCode, onEmail, onSent, onBack }
           {error}
         </Banner>
       ) : null}
-      <Button type="submit" variant="primary" size="lg" block loading={busy}>Send code</Button>
+      {limited && retry.remaining > 0 ? (
+        <Banner tone="warning">You can request another code in {retry.remaining} seconds.</Banner>
+      ) : null}
+      <Button type="submit" variant="primary" size="lg" block loading={busy} disabled={limited && retry.remaining > 0}>Send code</Button>
       <button type="button" className="dk-auth__link" onClick={onBack} disabled={busy}>Back to password sign-in</button>
     </form>
   );
@@ -249,38 +277,31 @@ interface CodeVerifyFormProps {
   purpose: CodePurpose;
   email: string;
   inviteCode?: string;
-  wait: number;
-  initialNotice: string | null;
   onVerified?: () => void;
   onChangeEmail: () => void;
   onUsePassword: () => void;
 }
 
-function CodeVerifyForm({ purpose, email, inviteCode, wait, initialNotice, onVerified, onChangeEmail, onUsePassword }: CodeVerifyFormProps) {
+function CodeVerifyForm({ purpose, email, inviteCode, onVerified, onChangeEmail, onUsePassword }: CodeVerifyFormProps) {
   const [code, setCode] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<'verify' | 'resend' | null>(null);
+  const submitting = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(initialNotice);
-  const [left, setLeft] = useState(Math.max(0, Math.round(wait)));
+  const resendDelay = useCountdown(RESEND_SECONDS);
+  const waiting = useCountdown(30);
   const tried = useRef<string | null>(null);
   const codeId = useId();
-
-  useEffect(() => {
-    if (left <= 0) return;
-    const t = setTimeout(() => setLeft((n) => n - 1), 1_000);
-    return () => clearTimeout(t);
-  }, [left]);
 
   useEffect(() => {
     document.getElementById(codeId)?.focus();
   }, [codeId]);
 
   const verify = useCallback(async (value: string) => {
-    if (busy || value.length !== CODE_LENGTH || tried.current === value) return;
+    if (submitting.current || value.length !== CODE_LENGTH || tried.current === value) return;
+    submitting.current = true;
     tried.current = value;
-    setBusy(true);
+    setBusy('verify');
     setError(null);
-    setNotice(null);
     try {
       await actions.verifyEmailCode(email, value);
       onVerified?.();
@@ -292,30 +313,36 @@ function CodeVerifyForm({ purpose, email, inviteCode, wait, initialNotice, onVer
       setError(tries !== null && tries >= 0
         ? `${humanError(err)} ${tries === 0 ? 'That was the last try: ask for a new code.' : `${tries} ${tries === 1 ? 'try' : 'tries'} left.`}`
         : humanError(err));
-      setBusy(false);
+    } finally {
+      submitting.current = false;
+      setBusy(null);
     }
-  }, [busy, email, onVerified]);
+  }, [email, onVerified]);
 
   const resend = async () => {
-    if (left > 0 || busy) return;
+    if (resendDelay.active() || submitting.current) return;
+    submitting.current = true;
+    setBusy('resend');
     setError(null);
-    setNotice(null);
     try {
       await actions.sendEmailCode(email, { purpose, inviteCode: inviteCode ?? null });
-      setNotice('A new code is on its way. Use the newest email.');
-      setLeft(RESEND_SECONDS);
+      resendDelay.start(RESEND_SECONDS);
+      waiting.start(30);
       tried.current = null;
       setCode('');
     } catch (err) {
-      if (err instanceof CodeError && err.retryAfter) setLeft(Math.round(err.retryAfter));
-      setError(humanError(err));
+      if (err instanceof CodeError && err.status === 429) resendDelay.start(err.retryAfter ?? RESEND_SECONDS);
+      else setError(humanError(err));
+    } finally {
+      submitting.current = false;
+      setBusy(null);
     }
   };
 
   return (
     <form className="dk-auth__form" onSubmit={(e) => { e.preventDefault(); void verify(code); }} noValidate>
       <h1 className="dk-auth__title">Check your email</h1>
-      <p className="dk-auth__lead">If <strong>{email}</strong> has a Dek account, we sent it a {CODE_LENGTH}-digit code. It works for 10 minutes. Nothing after a minute? Check the address and the spam folder.</p>
+      <p className="dk-auth__lead">{REQUEST_ACCEPTED}</p>
       <TextField
         id={codeId}
         label={`${CODE_LENGTH}-digit code`}
@@ -326,7 +353,7 @@ function CodeVerifyForm({ purpose, email, inviteCode, wait, initialNotice, onVer
         pattern="[0-9]*"
         maxLength={CODE_LENGTH}
         value={code}
-        disabled={busy}
+        disabled={busy !== null}
         onChange={(e) => {
           const v = e.target.value.replace(/\D/g, '').slice(0, CODE_LENGTH);
           setCode(v);
@@ -334,17 +361,17 @@ function CodeVerifyForm({ purpose, email, inviteCode, wait, initialNotice, onVer
         }}
       />
       {error ? <Banner tone="danger">{error}</Banner> : null}
-      {notice ? <Banner tone="success">{notice}</Banner> : null}
-      <Button type="submit" variant="primary" size="lg" block loading={busy} disabled={code.length !== CODE_LENGTH}>
+      {waiting.remaining === 0 ? <p className="dk-auth__lead" role="status">{STILL_WAITING}</p> : null}
+      <Button type="submit" variant="primary" size="lg" block loading={busy === 'verify'} disabled={busy !== null || code.length !== CODE_LENGTH}>
         {purpose === 'reset' ? 'Verify and choose a password' : 'Verify and sign in'}
       </Button>
       <div className="dk-auth__row">
-        <button type="button" className="dk-auth__link" onClick={() => void resend()} disabled={left > 0 || busy} aria-live="polite">
-          {left > 0 ? `Resend code in ${left} s` : 'Resend code'}
+        <button type="button" className="dk-auth__link" onClick={() => void resend()} disabled={resendDelay.remaining > 0 || busy !== null} aria-live="polite">
+          {busy === 'resend' ? 'Sending code' : resendDelay.remaining > 0 ? `Resend code in ${resendDelay.remaining} s` : 'Resend code'}
         </button>
-        <button type="button" className="dk-auth__link" onClick={onChangeEmail} disabled={busy}>Use a different email</button>
+        <button type="button" className="dk-auth__link" onClick={onChangeEmail} disabled={busy !== null}>Use a different email</button>
       </div>
-      <button type="button" className="dk-auth__link" onClick={onUsePassword} disabled={busy}>Sign in with a password instead</button>
+      <button type="button" className="dk-auth__link" onClick={onUsePassword} disabled={busy !== null}>Sign in with a password instead</button>
     </form>
   );
 }

@@ -295,6 +295,145 @@ const authMailerUrl = 'https://mailer.fixture.invalid/api/v1/transactional/send'
 const authSesUrl = 'https://email.ap-south-1.amazonaws.com/v2/email/outbound-emails';
 const authEmail = 'otp+fixture@jarurat.care';
 const authCode = '01234567';
+const issuance = '874cf0c4-dfd8-4349-9eac-639e0415a373';
+const retainedContentLost = {
+  status: 'failed', state: 'FAILED', jobId: 17, attempts: 0, message_id: null,
+  error: 'The message carried a secret held only in memory, and this process no longer has it.',
+};
+
+async function codeDelivery(t, responses, { app = 'Arc', fallback = true } = {}) {
+  const { deliverCode } = await import('../functions/auth-code/delivery.ts');
+  const calls = [];
+  const results = responses.slice();
+  let claims = 0;
+  const config = {
+    url: new URL(authMailerUrl).origin, apiKey: 'fixture',
+    ses: { accessKeyId: 'access-fixture', secretAccessKey: 'secret-fixture', configurationSet: 'otp-fixture' },
+  };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, ...options });
+    const next = results.shift();
+    assert(next, `Unexpected request to ${url}`);
+    return next(url, options);
+  });
+  const promise = deliverCode(config, {
+    issuance, template: app === 'Arc' ? 'dek-otp-shared206' : 'dek-otp',
+    email: authEmail, code: authCode, app,
+  }, performance.now() + 4000, async () => { claims += 1; return fallback; });
+  return { result: await promise, calls, claims };
+}
+
+const mailer = (body, status = 200) => () => Response.json(body, { status });
+const sent = mailer({ status: 'sent', messageId: 'primary-receipt', jobId: 17 });
+const notRecorded = mailer({ status: 'unknown' }, 404);
+const lost = () => { throw new TypeError('transport fixture'); };
+
+test('auth-code: Mailer acceptance carries issuance and fixed brand; queued and replay reconcile', async t => {
+  await t.test('sent', async sub => {
+    const { result, calls } = await codeDelivery(sub, [sent]);
+    assert.equal(result.state, 'accepted');
+    assert.equal(result.messageId, 'primary-receipt');
+    const body = JSON.parse(calls[0].body);
+    assert.equal(body.idempotencyKey, issuance);
+    assert.equal(body.sourceRecord, issuance);
+    assert.equal(body.data.APP_NAME, 'Arc');
+  });
+  for (const [status, http] of [['queued', 202], ['in_progress', 200]]) {
+    await t.test(status, async sub => {
+      const { result, calls } = await codeDelivery(sub, [
+        mailer({ status, jobId: 17, replay: status === 'in_progress' }, http),
+        mailer({ status: 'in_progress', state: 'SENDING', jobId: 17 }),
+      ]);
+      assert.equal(result.state, 'pending');
+      assert.equal(result.jobId, 17);
+      assert.equal(calls.length, 2);
+      assert.equal(new URL(calls[1].url).searchParams.get('idempotencyKey'), issuance);
+    });
+  }
+});
+
+test('auth-code: timeout before or after acceptance never creates two Mailer deliveries', async t => {
+  for (const acceptedBeforeTimeout of [false, true]) {
+    await t.test(String(acceptedBeforeTimeout), async sub => {
+      let deliveries = 0;
+      const { result, calls, claims } = await codeDelivery(sub, [
+        () => {
+          if (acceptedBeforeTimeout) deliveries += 1;
+          return lost();
+        },
+        acceptedBeforeTimeout ? mailer({ status: 'sent', message_id: 'primary-receipt', jobId: 17 }) : notRecorded,
+        ...(acceptedBeforeTimeout ? [] : [() => { deliveries += 1; return sent(); }]),
+      ]);
+      assert.equal(result.state, 'accepted');
+      assert.equal(deliveries, 1);
+      assert.equal(claims, 0);
+      for (const { body } of calls.filter(call => call.method === 'POST')) {
+        assert.equal(JSON.parse(body).idempotencyKey, issuance);
+      }
+    });
+  }
+});
+
+test('auth-code: rejection, policy and suppression never fall back; ambiguity stays pending', async t => {
+  const cases = [
+    [[mailer({ status: 'failed', error: 'Unknown template' }, 400)], 'failed'],
+    [[mailer({ status: 'blocked', code: 'rate_limit' }, 503)], 'failed'],
+    [[mailer({ status: 'blocked', code: 'rate_limit', jobId: 17 }, 503), mailer(retainedContentLost)], 'failed'],
+    [[mailer({ status: 'failed', state: 'SUPPRESSED', jobId: 17 }, 400)], 'suppressed'],
+    [[() => new Response('broken JSON'), lost], 'pending'],
+    [[lost, notRecorded, lost, notRecorded], 'pending'],
+    [[mailer({ status: 'sent' }), lost], 'pending'],
+    [[mailer({ status: 'failed', state: 'FAILED', jobId: 17 }, 400), mailer({ ...retainedContentLost, attempts: 1 })], 'failed'],
+  ];
+  for (const [responses, state] of cases) {
+    await t.test(state, async sub => {
+      const result = await codeDelivery(sub, responses);
+      assert.equal(result.result.state, state);
+      assert.equal(result.claims, 0);
+      assert.equal(result.calls.some(call => call.url === authSesUrl), false);
+    });
+  }
+});
+
+test('auth-code: only a terminal infrastructure failure before any provider attempt can claim SES', async t => {
+  for (const [app, fallback, providerStatus, expected] of [
+    ['Arc', true, 200, 'accepted'], ['Dek', true, 200, 'accepted'],
+    ['Arc', false, 200, 'failed'], ['Dek', true, 400, 'failed'],
+    ['Dek', true, 503, 'pending'],
+  ]) {
+    await t.test(`${app} ${fallback} ${providerStatus}`, async sub => {
+      const { result, calls, claims } = await codeDelivery(sub, [
+        mailer({ status: 'queued', jobId: 17 }, 202), mailer(retainedContentLost),
+        mailer({ MessageId: 'ses-receipt' }, providerStatus),
+      ], { app, fallback });
+      assert.equal(result.state, expected);
+      assert.equal(claims, 1);
+      const ses = calls.filter(call => call.url === authSesUrl);
+      assert.equal(ses.length, Number(fallback));
+      if (fallback) {
+        const payload = JSON.parse(ses[0].body);
+        assert.equal(payload.Content.Simple.Subject.Data, `Your ${app} sign-in code: ${authCode}`);
+        assert.match(payload.Content.Simple.Body.Html.Data, new RegExp(`signing in to ${app}`));
+        assert.equal(payload.ConfigurationSetName, 'otp-fixture');
+        assert.match(ses[0].headers.Authorization, /^AWS4-HMAC-SHA256 /);
+      }
+    });
+  }
+});
+
+test('auth-code: absolute deadline also bounds a fetch that ignores abort', async () => {
+  const { withinBudget } = await import('../functions/auth-code/delivery.ts');
+  let signal;
+  const started = performance.now();
+  const result = await withinBudget(started + 20, 5000, s => {
+    signal = s;
+    return new Promise(() => {});
+  });
+  assert.equal(result, undefined);
+  assert.equal(signal.aborted, true);
+  assert.ok(performance.now() - started < 250);
+});
+
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 let authFixtureId = 0;
 

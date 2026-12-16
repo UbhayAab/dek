@@ -43,9 +43,10 @@ function escapeHtml(value: string): string {
     .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
-export function renderCode(fields: CodeFields): { subject: string; html: string; text: string } {
-  const subject = SUBJECT.replace('{{CODE}}', fields.CODE);
-  const html = HTML.replace(/\{\{(CODE|EMAIL|FROM_NAME)\}\}/g,
+export function renderCode(fields: CodeFields, app: 'Arc' | 'Dek' = 'Dek'): { subject: string; html: string; text: string } {
+  const subject = SUBJECT.replace('Dek', app).replace('{{CODE}}', fields.CODE);
+  const template = app === 'Arc' ? HTML.replaceAll('Dek', 'Arc').replace('>D</div>', '>A</div>') : HTML;
+  const html = template.replace(/\{\{(CODE|EMAIL|FROM_NAME)\}\}/g,
     (_, field: keyof CodeFields) => escapeHtml(fields[field]));
   // Match Mailer's EmailTextRenderer for the plain text alternative.
   const text = html.replace(/<(script|style)[^>]*>.*?<\/\1>/gis, ' ')

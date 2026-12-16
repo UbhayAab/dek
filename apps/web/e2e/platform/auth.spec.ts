@@ -2,7 +2,7 @@
 // sent: see the auth-code notes above the code tests.
 import { createHash, createHmac } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { QA, db, env, password, signIn, waitReady, waitSignedIn, type DekWindow } from './helpers';
 
 const LEGACY_KEY = 'sb-ybddogqphinruyunnuwx-auth-token';
@@ -106,11 +106,109 @@ test('mail trouble points to the password; forgot password takes the same path',
   expect(sends).toBe(2);
 });
 
-test('too soon: straight to the code entry, the resend countdown follows retry_after', async ({ page }) => {
-  await answerSend(page, { status: 429, body: { error: 'too_soon', message: 'Wait a minute before asking for another code.', retry_after: 42 } });
-  await toCodeEntry(page, 'someone@example.org');
-  await expect(page.getByText('We sent you a code a moment ago. Use the code from that email.')).toBeVisible();
-  await expect(page.getByRole('button', { name: /Resend code in (4[0-2]) s/ })).toBeDisabled();
+test('mocked code recovery: 429 without a request token stays on the request form', async ({ page }) => {
+  await mockCode(page, (_, route) => codeReply(route, 429, {
+    error: 'too_soon', message: 'Wait a minute before asking for another code.', retry_after: 42,
+  }));
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Email me a sign-in code' }).click();
+  await page.getByLabel('Email', { exact: true }).fill('someone@example.org');
+  await page.getByRole('button', { name: 'Send code' }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in with a code' })).toBeVisible();
+  await expect(page.getByText(/You can request another code in 4[0-2] seconds/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Send code' })).toBeDisabled();
+  await page.clock.fastForward(43_000);
+  await expect(page.getByRole('button', { name: 'Send code' })).toBeEnabled();
+});
+
+function codeReply(route: Route, status: number, json: Record<string, unknown>) {
+  return route.fulfill({ status, json, headers: { 'access-control-allow-origin': '*' } });
+}
+
+async function mockCode(page: Page, reply: (body: Record<string, unknown>, route: Route) => Promise<unknown>) {
+  await page.route(/^https?:\/\//, async route => {
+    if (['localhost', '127.0.0.1'].includes(new URL(route.request().url()).hostname)) return route.continue();
+    if (!route.request().url().endsWith('/functions/v1/auth-code')) return route.abort();
+    if (route.request().method() === 'OPTIONS') {
+      return route.fulfill({ headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST',
+        'access-control-allow-headers': 'authorization, apikey, content-type' } });
+    }
+    return reply(route.request().postDataJSON(), route);
+  });
+  await page.clock.install();
+}
+
+for (const [width, outcome] of [[390, 'queued'], [1280, 'decoy']] as const) {
+  test(`mocked code recovery: ${outcome} gives generic guidance at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    const request = newRequest();
+    await mockCode(page, (_, route) => codeReply(route, 200, { ok: true, request }));
+    await toCodeEntry(page, 'member@codes.fixture');
+    await expect(page.getByText('If this email has access, your code will arrive shortly. Check your inbox and spam folder.')).toBeVisible();
+    await page.clock.fastForward(30_000);
+    await expect(page.getByText(/Still waiting\? Check your email address or use another sign-in method/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign in with a password instead' })).toBeVisible();
+  });
+}
+
+test('mocked code recovery: slow send, repeated clicks, failed replacement and expired code', async ({ page }) => {
+  const request = newRequest();
+  let sends = 0;
+  let presented: unknown;
+  let finish!: () => void;
+  await mockCode(page, async (body, route) => {
+    if (body.action === 'verify') {
+      presented = body.request;
+      return codeReply(route, 400, { error: 'expired' });
+    }
+    sends += 1;
+    if (sends === 1) {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return codeReply(route, 200, { ok: true, request });
+    }
+    return codeReply(route, 500, { error: 'server' });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Email me a sign-in code' }).click();
+  const field = page.getByLabel('Email', { exact: true });
+  await field.fill('member@codes.fixture');
+  await field.evaluate(input => {
+    if (!(input instanceof HTMLInputElement)) return;
+    input.form?.requestSubmit();
+    input.form?.requestSubmit();
+  });
+  await expect.poll(() => sends).toBe(1);
+  await expect(page.getByRole('button', { name: 'Send code' })).toBeDisabled();
+  finish();
+  await expect(page.getByRole('heading', { name: 'Check your email' })).toBeVisible();
+  await page.clock.fastForward(61_000);
+  await page.getByRole('button', { name: 'Resend code', exact: true }).click();
+  await expect(page.getByText(/We couldn't send your code right now/)).toBeVisible();
+  await page.getByLabel('8-digit code').fill('12345678');
+  await expect(page.getByText('This code has expired. Request a new one.')).toBeVisible();
+  expect(presented).toBe(request);
+  expect(sends).toBe(2);
+});
+
+test('mocked code recovery: offline and six-second response deadline offer a way back', async ({ page }) => {
+  let attempt = 0;
+  let finish!: () => void;
+  await mockCode(page, async (_, route) => {
+    if (++attempt === 1) return route.abort('internetdisconnected');
+    await new Promise<void>(resolve => { finish = resolve; });
+    await route.abort().catch(() => {});
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Email me a sign-in code' }).click();
+  await page.getByLabel('Email', { exact: true }).fill('member@codes.fixture');
+  await page.getByRole('button', { name: 'Send code' }).click();
+  await expect(page.getByText(/You are offline or the connection dropped/)).toBeVisible();
+  await page.getByRole('button', { name: 'Send code' }).click();
+  await expect.poll(() => attempt).toBe(2);
+  await page.clock.fastForward(6_001);
+  await expect(page.getByText(/We couldn't send your code right now/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Use password' })).toBeVisible();
+  finish();
 });
 
 test('code sign-in, verified by the real function: wrong code shows tries left, the right one signs in', async ({ page }) => {
@@ -189,7 +287,7 @@ test('invite: preview signed out, sign in, accept goes to the organization', asy
     await expect(page.getByRole('heading', { name: 'Sign in to accept' })).toBeVisible();
     // a person without an account asks for a code with this invite
     let sent: Record<string, unknown> | null = null;
-    await answerSend(page, { status: 200, body: { ok: true } }, (b) => { sent = b; });
+    await answerSend(page, { status: 200, body: { ok: true, request: newRequest() } }, (b) => { sent = b; });
     await page.getByRole('button', { name: 'Email me a sign-in code' }).click();
     await expect(page.getByText('New to Dek? This also creates your account.')).toBeVisible();
     await page.getByLabel('Email', { exact: true }).fill('newcomer@example.org');
