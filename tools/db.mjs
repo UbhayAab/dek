@@ -28,6 +28,11 @@ function sha(text) {
   return createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex');
 }
 
+// Keep a self-contained migration inside the runner's transaction with its ledger entry.
+function transactionBody(text) {
+  return text.replace(/^\s*begin;[ \t]*(\r?\n[\s\S]*\n)[ \t]*commit;\s*$/i, '$1');
+}
+
 async function connect({ exclusive = false } = {}) {
   const client = new pg.Client(pgConfig());
   await client.connect();
@@ -63,7 +68,7 @@ async function dev(file) {
     const started = Date.now();
     await client.query('begin');
     try {
-      await client.query(text);
+      await client.query(transactionBody(text));
       await client.query(
         `insert into dek_meta.migrations (filename, sha256) values ($1, $2)
          on conflict (filename) do update set sha256 = excluded.sha256, applied_at = now()`, [name, hash]);
@@ -123,7 +128,7 @@ async function migrate() {
       } else {
         await client.query('begin');
         try {
-          await client.query(text);
+          await client.query(transactionBody(text));
           await client.query('insert into dek_meta.migrations (filename, sha256) values ($1, $2)', [f, hash]);
           await client.query('commit');
         } catch (e) {

@@ -1,4 +1,5 @@
 import { sendSes, type SesConfig } from '../_shared/ses.ts';
+import { mailerTransition, receiptId, type AuthEvents } from '../_shared/auth-monitor.ts';
 
 const PRIMARY_MS = 1400;
 const RECOVERY_MS = 1500;
@@ -48,23 +49,19 @@ async function json(response: Response): Promise<WireReply> {
   }
 }
 
-const receiptId = (value: unknown) =>
-  typeof value === 'string' && /^[A-Za-z0-9._+=:@/-]{1,256}$/.test(value) ? value : undefined;
-
-async function mailerEvidence(response: Response, lookup: boolean): Promise<Evidence> {
+async function mailerEvidence(
+  response: Response, lookup: boolean, observe: (kind: 'queued' | 'accepted' | 'queue-ended') => void,
+): Promise<Evidence> {
   const body = await json(response);
-  const jobId = typeof body.jobId === 'number' && Number.isSafeInteger(body.jobId) && body.jobId > 0
-    ? body.jobId : undefined;
-  const messageId = receiptId(lookup ? body.message_id : body.messageId);
+  const { jobId, messageId, kind } = mailerTransition(body, response.ok, lookup);
   const base = { path: 'mailer' as const, jobId };
   if (lookup && response.status === 404 && body.status === 'unknown') return { state: 'unrecorded' };
   if (body.state === 'SUPPRESSED' || ['suppressed', 'bounced', 'complained'].includes(String(body.status))) {
     return { ...base, state: 'suppressed' };
   }
-  if (response.ok && body.status === 'sent' && messageId) return { ...base, state: 'accepted', messageId };
-  if (response.ok && jobId && ['queued', 'in_progress'].includes(String(body.status))) {
-    return { ...base, state: 'pending' };
-  }
+  if (kind) observe(kind);
+  if (kind === 'accepted') return { ...base, state: 'accepted', messageId };
+  if (kind === 'queued') return { ...base, state: 'pending' };
   // Mailer creates the job after checking suppression. This terminal state retains
   // the key and zero attempts prove it never reached SES. Other failures can hide
   // an accepted send or describe a policy decision.
@@ -84,7 +81,7 @@ async function mailerEvidence(response: Response, lookup: boolean): Promise<Evid
 
 export async function deliverCode(
   config: DeliveryConfig, issue: Issuance, deadline: number,
-  claimFallback: (signal: AbortSignal) => Promise<boolean>,
+  claimFallback: (signal: AbortSignal) => Promise<boolean>, events?: AuthEvents,
 ): Promise<Receipt> {
   const base = `${config.url}/api/v1/transactional`;
   const headers = { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' };
@@ -97,11 +94,14 @@ export async function deliverCode(
     sourceRecord: issue.issuance,
   });
   const pending: Receipt = { state: 'pending', path: 'mailer', reason: 'unknown' };
+  const evidence = (response: Response, lookup: boolean, signal: AbortSignal) => mailerEvidence(response, lookup, kind => {
+    if (!signal.aborted) events?.emit(kind, issue.issuance);
+  });
   const post = (signal: AbortSignal) => fetch(`${base}/send`, { method: 'POST', headers, body, signal, redirect: 'error' })
-    .then(response => mailerEvidence(response, false));
+    .then(response => evidence(response, false, signal));
   const lookup = (signal: AbortSignal) => fetch(
     `${base}/status?idempotencyKey=${encodeURIComponent(issue.issuance)}`, { headers, signal, redirect: 'error' },
-  ).then(response => mailerEvidence(response, true));
+  ).then(response => evidence(response, true, signal));
   const first = await withinBudget(deadline, PRIMARY_MS, post);
   let result: Receipt = first && first.state !== 'unrecorded' ? first : pending;
   if (result.reason === 'policy' || (result.state !== 'pending' && !(result.state === 'failed' && result.jobId))) {
